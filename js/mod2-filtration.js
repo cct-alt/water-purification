@@ -1,218 +1,218 @@
 /**
  * js/mod2-filtration.js
  * 模組二：過濾法（Filtration）
+ *
+ * 修正重點：
+ * 1. 燒杯 A 傾斜與水位下降時，按即時傾角與水平液面動態計算水內安全邊界，
+ *    確保四種雜質圖示完全浸於水中且絕不被水位線切斷。
+ * 2. 放大鏡內上層水位與穿過小孔的粒子完全同步：收水時上層水面平滑下降，
+ *    停止從頂部生成新粒子，可溶雜質與微生物隨剩餘水層穿過小孔進入下層濾液，
+ *    絕不出現在無水的空氣中。
  */
 (function () {
     const { utils, draw, setTip } = window.WaterApp;
-    const { clamp, lerp, smoothstep } = utils;
+    const { clamp, lerp, easeOutQuad, smoothstep } = utils;
 
-    const LARGE_COUNT = 16;
-    const SMALL_COUNT = 26;
-    const SOLUBLE_COUNT = 44;
-    const MICROBE_COUNT = 22;
-
-    // 微觀放大鏡專用粒子數量（確保完結時下方水層保留大量可溶雜質與微生物）
-    const ZOOM_LARGE_COUNT = 10;
-    const ZOOM_SMALL_COUNT = 16;
-    const ZOOM_SOLUBLE_COUNT = 60;
-    const ZOOM_MICROBE_COUNT = 28;
+    const LARGE_COUNT = 22;
+    const SMALL_COUNT = 34;
+    const SOLUBLE_COUNT = 36;
+    const MICROBE_COUNT = 14;
 
     const state = {
         isPlaying: false,
-        progress: 0,              // 0 ~ 1 主實驗過濾進度
-        activeModal: "none",      // 'none' | 'filter'
-        noteOpen: false,
-        particles: [],            // 主實驗粒子
-        dripDrops: [],            // 漏斗嘴滴落水珠
-        // 微觀放大鏡狀態
-        zoomPlaying: true,
-        zoomProgress: 0,          // 0 ~ 1 微觀過濾動畫進度
-        zoomLarge: [],
-        zoomSmall: [],
-        zoomSoluble: [],
-        zoomMicrobes: [],
+        progress: 0,           // 0 ~ 1（0% ~ 100% 過濾進度）
+        showMagnifier: true,   // 是否顯示右側橫切面放大鏡
+        quizAnswer: null,      // null | 'yes' | 'no'
+        beakerParticles: [],
+        residueParticles: [],
+        drops: [],
+        zoomStream: [],
+        zoomBlocked: [],
     };
 
     let ui = {};
     let keydownHandler = null;
 
-    // 初始化主實驗粒子
-    function initSimulation() {
-        const list = [];
+    // 計算放大鏡上層泥水水位比例（0 = 已排清，1 = 滿水位）
+    function getMagnifierUpperWaterFrac(p) {
+        if (p <= 0.04) return 0;
+        if (p < 0.12) return smoothstep((p - 0.04) / 0.08);
+        if (p <= 0.72) return 1;
+        if (p < 0.94) return 1 - smoothstep((p - 0.72) / 0.22);
+        return 0;
+    }
 
-        // 1. 較大的不可溶雜質（留在濾紙上）
+    // 重置放大鏡內穿過小孔的粒子隊列（全部由頂部上方排隊進入，確保不殘留於下方）
+    function resetZoomStream() {
+        const zStream = [];
+        for (let i = 0; i < 24; i++) {
+            const isMicrobe = i < 7;
+            zStream.push({
+                type: isMicrobe ? "microbe" : "soluble",
+                lane: i % 4,
+                yNorm: -0.04 - (i / 24) * 0.92,
+                speed: isMicrobe ? 0.20 + Math.random() * 0.05 : 0.26 + Math.random() * 0.08,
+                jitterX: (Math.random() - 0.5) * 0.18,
+                phase: Math.random() * Math.PI * 2,
+                r: 2.8 + Math.random() * 1.1,
+                done: false,
+            });
+        }
+        state.zoomStream = zStream;
+    }
+
+    // 初始化所有模擬粒子
+    function initSimulation() {
+        const bp = [];
+
+        // 1. 較大的不可溶雜質（記錄最大半徑 boundR，避免靠近水位或杯壁被切斷）
         for (let i = 0; i < LARGE_COUNT; i++) {
             const sides = 5 + Math.floor(Math.random() * 3);
             const verts = [];
-            const baseR = 3.8 + Math.random() * 1.8;
+            const baseR = 4.2 + Math.random() * 2.2;
             let maxR = 0;
             for (let s = 0; s < sides; s++) {
-                const ang = (s / sides) * Math.PI * 2;
-                const r = baseR * (0.75 + Math.random() * 0.35);
+                const angle = (s / sides) * Math.PI * 2;
+                const r = baseR * (0.74 + Math.random() * 0.38);
                 if (r > maxR) maxR = r;
-                verts.push({ x: Math.cos(ang) * r, y: Math.sin(ang) * r });
+                verts.push({ x: Math.cos(angle) * r, y: Math.sin(angle) * r });
             }
-            list.push({
+            bp.push({
                 type: "large",
-                nx: (Math.random() - 0.5) * 1.4,
-                ny: 0.15 + Math.random() * 0.75,
-                targetSlot: (i / LARGE_COUNT - 0.5) * 1.35,
+                nx: 0.08 + Math.random() * 0.84,
+                ny: 0.08 + Math.random() * 0.84,
+                pourAt: 0.08 + Math.random() * 0.72,
                 rot: Math.random() * Math.PI * 2,
-                boundR: maxR + 1,
+                boundR: maxR + 1.8,
                 verts,
                 color: i % 2 === 0 ? "#8b5a2b" : "#70421c",
-                phase: Math.random() * Math.PI * 2,
             });
         }
 
-        // 2. 較小的不可溶雜質（同樣被濾紙阻隔，留在濾紙上）
+        // 2. 較小的不可溶雜質
         for (let i = 0; i < SMALL_COUNT; i++) {
-            list.push({
+            bp.push({
                 type: "small",
-                nx: (Math.random() - 0.5) * 1.5,
-                ny: 0.10 + Math.random() * 0.80,
-                targetSlot: (i / SMALL_COUNT - 0.5) * 1.55,
-                r: 2.1 + Math.random() * 0.9,
+                nx: 0.06 + Math.random() * 0.88,
+                ny: 0.06 + Math.random() * 0.88,
+                pourAt: 0.06 + Math.random() * 0.76,
+                r: 2.2 + Math.random() * 1.1,
                 phase: Math.random() * Math.PI * 2,
             });
         }
 
-        // 3. 可溶雜質（穿過濾紙並全數保留在下方燒杯濾液中）
+        // 3. 可溶雜質
         for (let i = 0; i < SOLUBLE_COUNT; i++) {
-            list.push({
+            bp.push({
                 type: "soluble",
-                passAt: (i / SOLUBLE_COUNT) * 0.82 + Math.random() * 0.08,
-                upperNx: (Math.random() - 0.5) * 1.3,
-                upperNy: 0.15 + Math.random() * 0.75,
-                lowerNx: (Math.random() - 0.5) * 1.68,
-                lowerNy: 0.08 + Math.random() * 0.84,
-                r: 2.3 + Math.random() * 0.9,
+                nx: 0.06 + Math.random() * 0.88,
+                ny: 0.06 + Math.random() * 0.88,
+                bNx: 0.08 + Math.random() * 0.84,
+                bNy: 0.10 + Math.random() * 0.82,
+                pourAt: 0.06 + Math.random() * 0.76,
+                arriveAt: 0.14 + Math.random() * 0.78,
+                r: 2.3 + Math.random() * 1.0,
                 phase: Math.random() * Math.PI * 2,
             });
         }
 
-        // 4. 微生物（穿過濾紙並保留在下方燒杯濾液中持續游動）
+        // 4. 微生物
         for (let i = 0; i < MICROBE_COUNT; i++) {
-            const ang = Math.random() * Math.PI * 2;
-            const spd = 0.24 + Math.random() * 0.16;
-            list.push({
+            const a1 = Math.random() * Math.PI * 2;
+            const a2 = Math.random() * Math.PI * 2;
+            const spd = 0.09 + Math.random() * 0.07;
+            bp.push({
                 type: "microbe",
-                passAt: (i / MICROBE_COUNT) * 0.80 + Math.random() * 0.10,
-                upperNx: (Math.random() - 0.5) * 1.1,
-                upperNy: 0.20 + Math.random() * 0.65,
-                lowerNx: (Math.random() - 0.5) * 1.50,
-                lowerNy: 0.14 + Math.random() * 0.72,
-                vx: Math.cos(ang) * spd,
-                vy: Math.sin(ang) * spd,
-                heading: ang,
+                nx: 0.14 + Math.random() * 0.72,
+                ny: 0.14 + Math.random() * 0.72,
+                vx: Math.cos(a1) * spd,
+                vy: Math.sin(a1) * spd,
+                bNx: 0.15 + Math.random() * 0.70,
+                bNy: 0.16 + Math.random() * 0.70,
+                bVx: Math.cos(a2) * spd,
+                bVy: Math.sin(a2) * spd,
+                pourAt: 0.08 + Math.random() * 0.68,
+                arriveAt: 0.16 + Math.random() * 0.74,
                 phase: Math.random() * Math.PI * 2,
             });
         }
+        state.beakerParticles = bp;
 
-        state.particles = list;
-        state.dripDrops = [
-            { yFrac: 0.15 },
-            { yFrac: 0.62 },
-        ];
-    }
-
-    // 初始化濾紙微觀放大鏡粒子
-    function initFilterZoomParticles() {
-        state.zoomPlaying = true;
-        state.zoomProgress = 0;
-
-        // 5 個微孔中心水平比例位置（對應繪製時的 5 道濾紙微孔）
-        const poreXs = [0.20, 0.35, 0.50, 0.65, 0.80];
-
-        // 1. 較大的不可溶雜質（體積大於微孔，被阻隔在濾紙上方）
-        state.zoomLarge = Array.from({ length: ZOOM_LARGE_COUNT }, (_, i) => {
-            const sides = 6;
-            const baseR = 8.5 + (i % 3) * 1.6;
+        // 漏斗濾紙內積聚的殘渣粒子
+        const res = [];
+        for (let i = 0; i < 42; i++) {
+            const isLarge = i < 18;
+            const depth = Math.random();
+            const spread = (Math.random() - 0.5) * 2 * (0.18 + depth * 0.72);
             const verts = [];
-            for (let s = 0; s < sides; s++) {
-                const a = (s / sides) * Math.PI * 2;
-                const r = baseR * (0.78 + ((i + s) % 3) * 0.12);
-                verts.push({ x: Math.cos(a) * r, y: Math.sin(a) * r });
+            if (isLarge) {
+                const sides = 5 + Math.floor(Math.random() * 2);
+                const baseR = 4.2 + Math.random() * 2.2;
+                for (let s = 0; s < sides; s++) {
+                    const ang = (s / sides) * Math.PI * 2;
+                    const r = baseR * (0.75 + Math.random() * 0.35);
+                    verts.push({ x: Math.cos(ang) * r, y: Math.sin(ang) * r });
+                }
             }
-            const startX = 0.12 + ((i + 0.5) / ZOOM_LARGE_COUNT) * 0.76;
-            const startY = 0.12 + (i % 3) * 0.14;
-            return {
-                startX,
-                startY,
-                targetX: clamp(startX + (Math.random() - 0.5) * 0.04, 0.10, 0.90),
-                boundR: baseR + 1.5,
-                rot: (i * 0.7) % (Math.PI * 2),
+            res.push({
+                type: isLarge ? "large" : "small",
+                appearAt: 0.10 + (i / 42) * 0.80,
+                depth,
+                spread,
+                rot: Math.random() * Math.PI * 2,
                 verts,
                 color: i % 2 === 0 ? "#8b5a2b" : "#70421c",
-                arriveAt: 0.25 + (i / ZOOM_LARGE_COUNT) * 0.45,
-            };
-        });
+                r: 2.2 + Math.random() * 1.1,
+            });
+        }
+        state.residueParticles = res;
 
-        // 2. 較小的不可溶雜質（同樣大於微孔，卡在微孔上方無法通過）
-        state.zoomSmall = Array.from({ length: ZOOM_SMALL_COUNT }, (_, i) => {
-            const poreX = poreXs[i % poreXs.length];
-            const offset = ((Math.floor(i / poreXs.length) % 2 === 0 ? -1 : 1) * 0.028) + (Math.random() - 0.5) * 0.015;
-            return {
-                startX: clamp(poreX + (Math.random() - 0.5) * 0.12, 0.09, 0.91),
-                startY: 0.10 + (i % 4) * 0.13,
-                targetX: clamp(poreX + offset, 0.09, 0.91),
-                r: 4.3 + (i % 3) * 0.55,
-                arriveAt: 0.22 + (i / ZOOM_SMALL_COUNT) * 0.52,
-                phase: Math.random() * Math.PI * 2,
-            };
-        });
+        // 漏斗水滴
+        state.drops = [
+            { yFrac: 0.0, active: false },
+            { yFrac: 0.33, active: false },
+            { yFrac: 0.66, active: false },
+        ];
 
-        // 3. 可溶雜質（60 粒，12×5 均勻分佈於下方濾液，確保 100% 穿過並保留在下方水中）
-        const solCols = 12;
-        const solRows = Math.ceil(ZOOM_SOLUBLE_COUNT / solCols);
-        state.zoomSoluble = Array.from({ length: ZOOM_SOLUBLE_COUNT }, (_, i) => {
-            const poreX = poreXs[i % poreXs.length];
-            const col = i % solCols;
-            const row = Math.floor(i / solCols);
-            const lowerX = clamp(0.06 + (col / (solCols - 1)) * 0.88 + (Math.random() - 0.5) * 0.04, 0.05, 0.95);
-            const lowerY = clamp(0.08 + (row / Math.max(1, solRows - 1)) * 0.84 + (Math.random() - 0.5) * 0.06, 0.06, 0.94);
-            return {
-                poreX,
-                startX: clamp(poreX + (Math.random() - 0.5) * 0.14, 0.08, 0.92),
-                startY: 0.08 + (i % 5) * 0.14,
-                lowerX,
-                lowerY,
-                passStart: (i / ZOOM_SOLUBLE_COUNT) * 0.66,
-                passDur: 0.20 + (i % 4) * 0.015, // 最遲於 0.91 完成穿孔，完結時 100% 留在下方
-                r: 2.8 + (i % 3) * 0.45,
-                phase: Math.random() * Math.PI * 2,
-            };
-        });
+        // 放大鏡內穿過小孔的粒子（由頂部排隊）
+        resetZoomStream();
 
-        // 4. 微生物（28 隻，7×4 均勻分佈於下方濾液，完結時全數留在下方水中持續游動）
-        const micCols = 7;
-        const micRows = Math.ceil(ZOOM_MICROBE_COUNT / micCols);
-        state.zoomMicrobes = Array.from({ length: ZOOM_MICROBE_COUNT }, (_, i) => {
-            const poreX = poreXs[i % poreXs.length];
-            const ang = Math.random() * Math.PI * 2;
-            const spd = 0.075 + Math.random() * 0.045;
-            const col = i % micCols;
-            const row = Math.floor(i / micCols);
-            return {
-                poreX,
-                startX: clamp(poreX + (Math.random() - 0.5) * 0.12, 0.10, 0.90),
-                startY: 0.10 + (i % 4) * 0.15,
-                passStart: (i / ZOOM_MICROBE_COUNT) * 0.64,
-                passDur: 0.22 + (i % 3) * 0.02, // 最遲於 0.90 完成穿孔，完結時 100% 留在下方
-                nx: clamp(0.09 + (col / (micCols - 1)) * 0.82 + (Math.random() - 0.5) * 0.05, 0.07, 0.93),
-                ny: clamp(0.12 + (row / Math.max(1, micRows - 1)) * 0.76 + (Math.random() - 0.5) * 0.07, 0.09, 0.91),
-                vx: Math.cos(ang) * spd,
-                vy: Math.sin(ang) * spd,
-                heading: ang,
+        // 放大鏡內被小孔阻擋的不可溶雜質
+        const zBlocked = [];
+        for (let i = 0; i < 22; i++) {
+            const isLarge = i < 9;
+            const lane = i % 4;
+            const layer = Math.floor(i / 4);
+            const verts = [];
+            const radius = isLarge ? 10.5 + Math.random() * 2.5 : 7.2 + Math.random() * 1.2;
+            if (isLarge) {
+                const sides = 6;
+                for (let s = 0; s < sides; s++) {
+                    const ang = (s / sides) * Math.PI * 2;
+                    const r = radius * (0.78 + Math.random() * 0.3);
+                    verts.push({ x: Math.cos(ang) * r, y: Math.sin(ang) * r });
+                }
+            }
+            zBlocked.push({
+                type: isLarge ? "large" : "small",
+                lane,
+                offsetX: (Math.random() - 0.5) * 26,
+                stackLevel: layer,
+                appearAt: 0.08 + (i / 22) * 0.80,
+                radius,
+                verts,
+                rot: Math.random() * Math.PI * 2,
+                color: i % 2 === 0 ? "#8b5a2b" : "#70421c",
                 phase: Math.random() * Math.PI * 2,
-            };
-        });
+            });
+        }
+        state.zoomBlocked = zBlocked;
     }
 
     // 更新模擬狀態
     function update(dt, clock) {
         if (state.isPlaying) {
-            state.progress += dt * 0.09; // 約 11 秒完成整個過濾示範
+            state.progress += dt * 0.085;
             if (state.progress >= 1) {
                 state.progress = 1;
                 state.isPlaying = false;
@@ -222,644 +222,919 @@
             syncControlsUI();
         }
 
-        // 主實驗漏斗嘴滴水動畫
-        if (state.progress > 0.02 && state.progress < 0.99) {
-            const dropSpeed = state.isPlaying ? 1.15 : 0.45;
-            for (const d of state.dripDrops) {
-                d.yFrac = (d.yFrac + dt * dropSpeed) % 1;
-            }
-        }
-
-        // 主實驗微生物游動（無論在上方漏斗或下方燒杯均保持活躍）
-        for (const p of state.particles) {
+        // 微生物自主游動
+        for (const p of state.beakerParticles) {
             if (p.type !== "microbe") continue;
-            p.lowerNx += p.vx * dt;
-            p.lowerNy += p.vy * dt;
-            if (Math.random() < 0.04) {
+            p.nx += p.vx * dt;
+            p.ny += p.vy * dt;
+            if (Math.random() < 0.03) {
                 const turn = (Math.random() - 0.5) * 1.1;
                 const c = Math.cos(turn), s = Math.sin(turn);
                 const nvx = p.vx * c - p.vy * s;
                 const nvy = p.vx * s + p.vy * c;
-                p.vx = nvx;
-                p.vy = nvy;
+                p.vx = nvx; p.vy = nvy;
             }
-            if (p.lowerNx < -0.78) { p.lowerNx = -0.78; p.vx = Math.abs(p.vx); }
-            if (p.lowerNx > 0.78) { p.lowerNx = 0.78; p.vx = -Math.abs(p.vx); }
-            if (p.lowerNy < 0.12) { p.lowerNy = 0.12; p.vy = Math.abs(p.vy); }
-            if (p.lowerNy > 0.88) { p.lowerNy = 0.88; p.vy = -Math.abs(p.vy); }
-            p.heading = Math.atan2(p.vy, p.vx);
+            if (p.nx < 0.08) { p.nx = 0.08; p.vx = Math.abs(p.vx); }
+            if (p.nx > 0.92) { p.nx = 0.92; p.vx = -Math.abs(p.vx); }
+            if (p.ny < 0.08) { p.ny = 0.08; p.vy = Math.abs(p.vy); }
+            if (p.ny > 0.92) { p.ny = 0.92; p.vy = -Math.abs(p.vy); }
+
+            p.bNx += p.bVx * dt;
+            p.bNy += p.bVy * dt;
+            if (Math.random() < 0.03) {
+                const turn = (Math.random() - 0.5) * 1.1;
+                const c = Math.cos(turn), s = Math.sin(turn);
+                const nvx = p.bVx * c - p.bVy * s;
+                const nvy = p.bVx * s + p.bVy * c;
+                p.bVx = nvx; p.bVy = nvy;
+            }
+            if (p.bNx < 0.12) { p.bNx = 0.12; p.bVx = Math.abs(p.bVx); }
+            if (p.bNx > 0.88) { p.bNx = 0.88; p.bVx = -Math.abs(p.bVx); }
+            if (p.bNy < 0.14) { p.bNy = 0.14; p.bVy = Math.abs(p.bVy); }
+            if (p.bNy > 0.86) { p.bNy = 0.86; p.bVy = -Math.abs(p.bVy); }
         }
 
-        // 微觀放大鏡動畫更新
-        if (state.activeModal === "filter") {
-            if (state.zoomPlaying) {
-                state.zoomProgress += dt * 0.13; // 約 7.7 秒播放完整微觀過濾過程
-                if (state.zoomProgress >= 1) {
-                    state.zoomProgress = 1;
-                    state.zoomPlaying = false;
-                }
+        // 漏斗滴水
+        const isFiltering = state.progress > 0.08 && state.progress < 0.97;
+        const flowSpeed = state.isPlaying ? 1.15 : isFiltering ? 0.35 : 0;
+        for (const d of state.drops) {
+            d.active = isFiltering;
+            if (isFiltering) {
+                d.yFrac = (d.yFrac + dt * flowSpeed) % 1;
             }
+        }
 
-            // 下方水層內的微生物持續游動並嚴格限制在下方水層範圍內（完結時全數保留）
-            for (const m of state.zoomMicrobes) {
-                const passed = state.zoomProgress >= m.passStart + m.passDur;
-                if (!passed) continue;
+        // 放大鏡內動態微粒（與上層水位同步：收水時隨液面下降穿過小孔，絕不出現在無水空氣中）
+        if (state.progress > 0.04) {
+            const upperWaterFrac = getMagnifierUpperWaterFrac(state.progress);
+            const minAllowedYNorm = lerp(0.50, 0.0, upperWaterFrac);
+            const streamFactor = state.progress < 0.94 ? (state.isPlaying ? 1 : 0.45) : 0.85;
 
-                m.nx += m.vx * dt;
-                m.ny += m.vy * dt;
-                if (Math.random() < 0.045) {
-                    const turn = (Math.random() - 0.5) * 1.2;
-                    const c = Math.cos(turn), s = Math.sin(turn);
-                    const nvx = m.vx * c - m.vy * s;
-                    const nvy = m.vx * s + m.vy * c;
-                    m.vx = nvx;
-                    m.vy = nvy;
+            for (const z of state.zoomStream) {
+                if (z.done) continue;
+
+                if (state.progress < 0.94) {
+                    z.yNorm += dt * z.speed * streamFactor;
+
+                    // 隨上層水位下降同步推進，確保已進入視野的粒子留在水層內
+                    if (z.yNorm >= 0 && z.yNorm < minAllowedYNorm) {
+                        z.yNorm = minAllowedYNorm;
+                    }
+
+                    if (z.yNorm > 1.04) {
+                        if (state.progress < 0.72) {
+                            z.yNorm = -0.04;
+                        } else {
+                            // 開始收水後不再從頂部生成新粒子
+                            z.done = true;
+                        }
+                    }
+                } else {
+                    // 上方泥水已排清：未進入視野的粒子不再落下，已濾過的留在下層濾液中
+                    if (z.yNorm < 0) {
+                        z.done = true;
+                    } else if (z.yNorm < 0.62) {
+                        z.yNorm = 0.62 + (z.phase / (Math.PI * 2)) * 0.28;
+                    } else {
+                        z.yNorm = clamp(z.yNorm + Math.sin(clock * 2 + z.phase) * dt * 0.06, 0.62, 0.94);
+                    }
                 }
-                if (m.nx < 0.06) { m.nx = 0.06; m.vx = Math.abs(m.vx); }
-                if (m.nx > 0.94) { m.nx = 0.94; m.vx = -Math.abs(m.vx); }
-                if (m.ny < 0.08) { m.ny = 0.08; m.vy = Math.abs(m.vy); }
-                if (m.ny > 0.92) { m.ny = 0.92; m.vy = -Math.abs(m.vy); }
-                m.heading = Math.atan2(m.vy, m.vx);
             }
         }
 
         updateStatusAndTips();
     }
 
-    // 主畫布繪製
-    function render(ctx, W, H, clock) {
+    /**
+     * 繪製傾倒中的原泥水燒杯（燒杯 A）
+     * 根據即時傾角與水平液面 surfaceY 動態映射粒子座標至「水體內部安全區」，
+     * 讓雜質自然聚向剩餘水體，絕不會在液面邊緣被裁切斷開。
+     */
+    function drawSourceBeakerBySpout(ctx, spoutX, spoutY, w, h, angle, fillRatio, clock) {
         const microView = window.WaterApp.state.microView;
-        const showEnglish = window.WaterApp.state.showEnglish;
-        const p = state.progress;
-
-        const tableY = H * 0.88;
-        ctx.fillStyle = microView ? "rgba(0,0,0,0.28)" : "rgba(15,23,42,0.08)";
-        ctx.fillRect(0, tableY, W, 3);
-
-        const cx = W * 0.48;
-        const funnelTopY = H * 0.12;
-        const funnelTopHalfW = Math.min(86, W * 0.14);
-        const funnelNeckHalfW = 9;
-        const funnelConeBotY = funnelTopY + 112;
-        const stemBotY = funnelConeBotY + 52;
-
-        const bW = Math.min(144, W * 0.22);
-        const bH = 132;
-        const bX = cx - bW / 2;
-        const bY = tableY - bH + 4;
-
-        // ---------------------------------------------------------
-        // 1. 鐵架台與漏斗圈（支撐漏斗）
-        // ---------------------------------------------------------
-        const standX = cx - funnelTopHalfW - 44;
-        ctx.save();
-        ctx.fillStyle = microView ? "#475569" : "#334155";
-        ctx.fillRect(standX - 24, tableY - 8, 48, 8);
-        ctx.fillRect(standX - 4, funnelTopY - 14, 8, tableY - 8 - (funnelTopY - 14));
-        ctx.strokeStyle = microView ? "#64748b" : "#475569";
-        ctx.lineWidth = 4;
-        ctx.beginPath();
-        ctx.moveTo(standX, funnelTopY + 56);
-        ctx.lineTo(cx - funnelTopHalfW * 0.56, funnelTopY + 56);
-        ctx.stroke();
-        ctx.restore();
-
-        // ---------------------------------------------------------
-        // 2. 漏斗、摺疊濾紙與上方未過濾泥水
-        // ---------------------------------------------------------
-        const upperWaterFrac = clamp(0.76 * (1 - p), 0, 0.76);
-        const upperWaterTopY = lerp(funnelConeBotY - 10, funnelTopY + 22, upperWaterFrac / 0.76);
+        const innerPad = 6;
+        const spoutLocalX = w + 5;
+        const spoutLocalY = 4;
 
         ctx.save();
-        // 濾紙錐形背景
-        ctx.beginPath();
-        ctx.moveTo(cx - funnelTopHalfW + 6, funnelTopY + 6);
-        ctx.lineTo(cx + funnelTopHalfW - 6, funnelTopY + 6);
-        ctx.lineTo(cx, funnelConeBotY - 4);
-        ctx.closePath();
-        ctx.fillStyle = microView ? "rgba(241, 245, 249, 0.16)" : "#fffbeb";
-        ctx.fill();
-        ctx.strokeStyle = microView ? "#cbd5e1" : "#d97706";
-        ctx.lineWidth = 1.6;
-        ctx.setLineDash([4, 3]);
-        ctx.stroke();
-        ctx.setLineDash([]);
+        ctx.translate(spoutX, spoutY);
+        ctx.rotate(angle);
+        ctx.translate(-spoutLocalX, -spoutLocalY);
 
-        // 漏斗上方剩餘泥水裁切
-        if (upperWaterFrac > 0.02) {
+        const cxL = w / 2;
+        const cyL = h / 2;
+        const sinA = Math.sin(angle);
+        const cosA = Math.cos(angle);
+        const spoutWorldDy = (spoutLocalX - cxL) * sinA + (spoutLocalY - cyL) * cosA;
+
+        if (fillRatio > 0.025) {
+            const rawSurfaceY = lerp(h * 0.44, -h * 0.32, fillRatio);
+            const surfaceY = Math.max(spoutWorldDy - 2, rawSurfaceY);
+
             ctx.save();
+            // 1. 裁切於燒杯玻璃內壁
             ctx.beginPath();
-            ctx.moveTo(cx - funnelTopHalfW + 8, funnelTopY + 8);
-            ctx.lineTo(cx + funnelTopHalfW - 8, funnelTopY + 8);
-            ctx.lineTo(cx, funnelConeBotY - 6);
-            ctx.closePath();
+            ctx.roundRect(innerPad, 9, w - innerPad * 2, h - 16, [2, 2, 8, 8]);
             ctx.clip();
 
-            ctx.fillStyle = microView ? "rgba(56, 189, 248, 0.24)" : "rgba(172, 136, 78, 0.86)";
-            ctx.fillRect(cx - funnelTopHalfW, upperWaterTopY, funnelTopHalfW * 2, funnelConeBotY - upperWaterTopY);
-            ctx.restore();
-        }
+            // 2. 轉至世界水平座標，繪製水平液體與液面高光
+            ctx.save();
+            ctx.translate(cxL, cyL);
+            ctx.rotate(-angle);
 
-        // 繪製留在漏斗濾紙上的雜質，以及尚未穿過濾紙的可溶雜質與微生物
-        for (const item of state.particles) {
-            if (item.type === "large" || item.type === "small") {
-                const settle = smoothstep(clamp(p * 1.25, 0, 1));
-                const curNx = lerp(item.nx, item.targetSlot, settle);
-                const coneY = lerp(funnelTopY + 24, funnelConeBotY - 14, clamp(item.ny + settle * 0.55, 0.12, 0.94));
-                const halfSpan = lerp(funnelTopHalfW - 14, 10, (coneY - funnelTopY) / (funnelConeBotY - funnelTopY));
-                const px = cx + curNx * halfSpan;
+            ctx.beginPath();
+            ctx.rect(-w * 1.4, surfaceY, w * 2.8, h * 2.2);
+            ctx.clip();
 
-                if (item.type === "large") {
-                    draw.largeParticle(ctx, px, coneY, item.verts, item.rot, item.color, microView);
-                } else {
-                    draw.smallParticle(ctx, px, coneY, item.r, microView);
+            if (microView) {
+                const g = ctx.createLinearGradient(0, surfaceY, 0, surfaceY + h);
+                g.addColorStop(0, "rgba(56, 189, 248, 0.25)");
+                g.addColorStop(1, "rgba(14, 116, 144, 0.38)");
+                ctx.fillStyle = g;
+            } else {
+                const g = ctx.createLinearGradient(0, surfaceY, 0, surfaceY + h);
+                g.addColorStop(0, "rgba(182, 148, 92, 0.85)");
+                g.addColorStop(1, "rgba(148, 112, 62, 0.93)");
+                ctx.fillStyle = g;
+            }
+            ctx.fillRect(-w * 1.4, surfaceY, w * 2.8, h * 2.2);
+
+            // 水平液面高光線
+            ctx.beginPath();
+            ctx.moveTo(-w * 1.4, surfaceY + 1);
+            ctx.lineTo(w * 1.4, surfaceY + 1);
+            ctx.strokeStyle = microView ? "rgba(125, 211, 252, 0.78)" : "rgba(255, 255, 255, 0.7)";
+            ctx.lineWidth = 1.8;
+            ctx.stroke();
+
+            // 3. 轉回燒杯局部座標，按即時水位安全邊界繪製完整粒子（絕不被水面切開）
+            ctx.rotate(angle);
+            ctx.translate(-cxL, -cyL);
+
+            for (const p of state.beakerParticles) {
+                if (state.progress >= p.pourAt) continue;
+                if (!microView && (p.type === "soluble" || p.type === "microbe")) continue;
+
+                // 依粒子實際大小預留與液面及杯壁的安全邊距
+                const boundR =
+                    p.type === "large"
+                        ? p.boundR
+                        : p.type === "microbe"
+                            ? 10.5
+                            : p.r + 1.8;
+
+                const maxLocalY = h - 7 - boundR;
+                const dyMax = maxLocalY - cyL;
+                const rightBound = w - innerPad - boundR;
+                let leftBound = innerPad + boundR;
+
+                if (sinA > 0.001) {
+                    const minValidPx = cxL + (surfaceY + boundR - dyMax * cosA) / sinA;
+                    leftBound = Math.max(leftBound, minValidPx);
                 }
-            } else if (p < item.passAt && upperWaterFrac > 0.05) {
-                if (!microView) continue;
-                const localFrac = clamp(p / Math.max(0.05, item.passAt), 0, 1);
-                const py = lerp(upperWaterTopY + 8, funnelConeBotY - 12, clamp(item.upperNy * (1 - localFrac * 0.4) + localFrac * 0.6, 0.1, 0.95));
-                const halfSpan = lerp(funnelTopHalfW - 16, 8, (py - funnelTopY) / (funnelConeBotY - funnelTopY));
-                const px = cx + item.upperNx * halfSpan;
-                if (item.type === "soluble") {
-                    draw.solubleParticle(ctx, px, py, item.r, clock, item.phase);
-                } else if (item.type === "microbe") {
+
+                // 若剩餘水體已窄於粒子完整尺寸，則不強行擠入或裁切
+                if (leftBound >= rightBound) continue;
+
+                const px = lerp(leftBound, rightBound, p.nx);
+                const surfaceLocalY = cyL + (surfaceY + boundR - (px - cxL) * sinA) / cosA;
+                const minLocalY = Math.max(10 + boundR, surfaceLocalY);
+                if (minLocalY > maxLocalY) continue;
+
+                const py = lerp(minLocalY, maxLocalY, p.ny);
+
+                if (p.type === "large") {
+                    draw.largeParticle(ctx, px, py, p.verts, p.rot, p.color, microView);
+                } else if (p.type === "small") {
+                    draw.smallParticle(ctx, px, py, p.r, microView);
+                } else if (p.type === "soluble") {
+                    draw.solubleParticle(ctx, px, py, p.r, clock, p.phase);
+                } else if (p.type === "microbe") {
                     ctx.save();
                     ctx.translate(px, py);
-                    ctx.scale(0.75, 0.75);
-                    draw.microbe(ctx, 0, 0, item.heading, clock, item.phase, false);
+                    ctx.scale(0.72, 0.72);
+                    draw.microbe(ctx, 0, 0, Math.atan2(p.vy, p.vx), clock, p.phase, false);
                     ctx.restore();
                 }
             }
+
+            ctx.restore();
+            ctx.restore();
         }
 
-        // 玻璃漏斗外框
-        ctx.strokeStyle = microView ? "#94a3b8" : "#475569";
-        ctx.lineWidth = 2.4;
-        ctx.lineCap = "round";
-        ctx.lineJoin = "round";
-        ctx.beginPath();
-        ctx.moveTo(cx - funnelTopHalfW, funnelTopY);
-        ctx.lineTo(cx - funnelNeckHalfW, funnelConeBotY);
-        ctx.lineTo(cx - funnelNeckHalfW, stemBotY);
-        ctx.moveTo(cx + funnelTopHalfW, funnelTopY);
-        ctx.lineTo(cx + funnelNeckHalfW, funnelConeBotY);
-        ctx.lineTo(cx + funnelNeckHalfW, stemBotY - 10);
-        ctx.stroke();
+        draw.beakerGlass(ctx, w, h, microView);
         ctx.restore();
+    }
 
-        // ---------------------------------------------------------
-        // 3. 下方接收燒杯與濾液（保留所有穿過濾紙的微生物與可溶雜質）
-        // ---------------------------------------------------------
-        const filtrateFill = clamp(p, 0, 1) * 0.74;
-        const innerPad = 8;
-        const liquidMaxH = bH - 18;
-        const liquidH = liquidMaxH * filtrateFill;
-        const liquidTopY = bY + bH - 7 - liquidH;
-
-        // 滴落水珠
-        if (p > 0.02 && p < 0.99) {
-            for (const d of state.dripDrops) {
-                const dy = lerp(stemBotY + 3, Math.max(stemBotY + 12, liquidTopY), d.yFrac);
-                ctx.save();
-                ctx.beginPath();
-                ctx.moveTo(cx, dy - 5);
-                ctx.quadraticCurveTo(cx + 3.6, dy + 2, cx, dy + 4.2);
-                ctx.quadraticCurveTo(cx - 3.6, dy + 2, cx, dy - 5);
-                ctx.fillStyle = microView ? "#38bdf8" : "rgba(56, 189, 248, 0.88)";
-                ctx.fill();
-                ctx.restore();
-            }
-        }
+    // 繪製下方接收濾液燒杯（燒杯 B）
+    function drawFiltrateBeaker(ctx, x, y, w, h, fillRatio, clock) {
+        const microView = window.WaterApp.state.microView;
+        const showEnglish = window.WaterApp.state.showEnglish;
+        const innerPad = 7;
+        const liquidMaxH = h - 18;
+        const liquidH = Math.max(0, liquidMaxH * fillRatio);
+        const liquidTop = h - 7 - liquidH;
+        const liquidBottom = h - 7;
 
         ctx.save();
-        ctx.translate(bX, bY);
-        if (liquidH > 2) {
+        ctx.translate(x, y);
+
+        if (liquidH > 1.5) {
             ctx.save();
             ctx.beginPath();
-            ctx.roundRect(innerPad, bH - 7 - liquidH, bW - innerPad * 2, liquidH, [2, 2, 10, 10]);
+            ctx.roundRect(innerPad, liquidTop, w - innerPad * 2, liquidH, [2, 2, 10, 10]);
             ctx.clip();
 
-            const g = ctx.createLinearGradient(0, bH - 7 - liquidH, 0, bH - 7);
             if (microView) {
-                g.addColorStop(0, "rgba(56, 189, 248, 0.22)");
-                g.addColorStop(1, "rgba(14, 165, 233, 0.34)");
+                const g = ctx.createLinearGradient(0, liquidTop, 0, liquidBottom);
+                g.addColorStop(0, "rgba(56, 189, 248, 0.24)");
+                g.addColorStop(1, "rgba(14, 116, 144, 0.36)");
+                ctx.fillStyle = g;
+                ctx.fillRect(innerPad, liquidTop, w - innerPad * 2, liquidH);
             } else {
-                g.addColorStop(0, "rgba(186, 230, 253, 0.55)");
-                g.addColorStop(1, "rgba(125, 211, 252, 0.70)");
+                const g = ctx.createLinearGradient(0, liquidTop, 0, liquidBottom);
+                g.addColorStop(0, "rgba(186, 230, 253, 0.56)");
+                g.addColorStop(1, "rgba(125, 211, 252, 0.68)");
+                ctx.fillStyle = g;
+                ctx.fillRect(innerPad, liquidTop, w - innerPad * 2, liquidH);
+
+                if (state.progress >= 0.85) {
+                    const shimmer = 0.45 + 0.35 * Math.sin(clock * 3.5);
+                    ctx.strokeStyle = `rgba(255, 255, 255, ${shimmer.toFixed(2)})`;
+                    ctx.lineWidth = 1.6;
+                    const sx = w * 0.32;
+                    const sy = liquidTop + liquidH * 0.42;
+                    ctx.beginPath();
+                    ctx.moveTo(sx - 5, sy); ctx.lineTo(sx + 5, sy);
+                    ctx.moveTo(sx, sy - 5); ctx.lineTo(sx, sy + 5);
+                    ctx.stroke();
+                }
             }
-            ctx.fillStyle = g;
-            ctx.fillRect(innerPad, bH - 7 - liquidH, bW - innerPad * 2, liquidH);
 
-            // 顯微透視鏡下：繪製所有已穿過濾紙並保留在下方燒杯中的可溶雜質與微生物
-            if (microView && liquidH > 12) {
-                const minLiqY = bH - 7 - liquidH + 8;
-                const maxLiqY = bH - 13;
-                for (const item of state.particles) {
-                    if (item.type !== "soluble" && item.type !== "microbe") continue;
-                    if (p < item.passAt) continue;
-
-                    const px = bW / 2 + item.lowerNx * (bW / 2 - innerPad - 8);
-                    const py = lerp(minLiqY, maxLiqY, item.lowerNy);
-                    if (item.type === "soluble") {
-                        draw.solubleParticle(ctx, px, py, item.r, clock, item.phase);
+            if (microView) {
+                for (const p of state.beakerParticles) {
+                    if (p.type !== "soluble" && p.type !== "microbe") continue;
+                    if (state.progress < p.arriveAt) continue;
+                    const px = innerPad + p.bNx * (w - innerPad * 2);
+                    const py = liquidTop + p.bNy * liquidH;
+                    if (p.type === "soluble") {
+                        draw.solubleParticle(ctx, px, py, p.r, clock, p.phase);
                     } else {
-                        ctx.save();
-                        ctx.translate(px, py);
-                        ctx.scale(0.80, 0.80);
-                        draw.microbe(ctx, 0, 0, item.heading, clock, item.phase, false);
-                        ctx.restore();
+                        draw.microbe(ctx, px, py, Math.atan2(p.bVy, p.bVx), clock, p.phase, false);
                     }
                 }
             }
 
             ctx.beginPath();
-            ctx.moveTo(innerPad, bH - 6 - liquidH);
-            ctx.lineTo(bW - innerPad, bH - 6 - liquidH);
-            ctx.strokeStyle = microView ? "rgba(125, 211, 252, 0.85)" : "rgba(255, 255, 255, 0.88)";
+            ctx.moveTo(innerPad, liquidTop + 1);
+            ctx.lineTo(w - innerPad, liquidTop + 1);
+            ctx.strokeStyle = microView ? "rgba(125, 211, 252, 0.8)" : "rgba(255, 255, 255, 0.85)";
             ctx.lineWidth = 2;
+            ctx.stroke();
+
+            ctx.restore();
+        }
+
+        draw.beakerGlass(ctx, w, h, microView);
+        ctx.restore();
+
+        ctx.save();
+        ctx.textAlign = "center";
+        ctx.fillStyle = microView ? "#e2e8f0" : "#1e293b";
+        ctx.font = "700 13.5px 'PingFang HK', 'Microsoft JhengHei', sans-serif";
+        ctx.fillText(
+            state.progress >= 0.15 ? "燒杯 B：濾液（清澈）" : "燒杯 B：接收濾液",
+            x + w / 2,
+            y + h + 21
+        );
+        if (showEnglish) {
+            ctx.fillStyle = microView ? "#94a3b8" : "#64748b";
+            ctx.font = "500 11.5px sans-serif";
+            ctx.fillText("Filtrate", x + w / 2, y + h + 37);
+        }
+        ctx.restore();
+    }
+
+    // 繪製右側「濾紙橫切面微觀放大鏡」
+    function drawPoreMagnifier(ctx, boxX, boxY, boxW, boxH, anchorX, anchorY, clock) {
+        const showEnglish = window.WaterApp.state.showEnglish;
+
+        ctx.save();
+        ctx.strokeStyle = "rgba(14, 165, 233, 0.72)";
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(anchorX, anchorY);
+        ctx.lineTo(boxX, boxY + 34);
+        ctx.moveTo(anchorX, anchorY);
+        ctx.lineTo(boxX, boxY + boxH - 22);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.arc(anchorX, anchorY, 8, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(56, 189, 248, 0.25)";
+        ctx.fill();
+        ctx.strokeStyle = "#0ea5e9";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.roundRect(boxX, boxY, boxW, boxH, 14);
+        const bgGrad = ctx.createLinearGradient(boxX, boxY, boxX, boxY + boxH);
+        bgGrad.addColorStop(0, "#0f172a");
+        bgGrad.addColorStop(1, "#1e293b");
+        ctx.fillStyle = bgGrad;
+        ctx.fill();
+        ctx.strokeStyle = "#38bdf8";
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
+
+        const headerH = 38;
+        ctx.beginPath();
+        ctx.roundRect(boxX, boxY, boxW, headerH, [14, 14, 0, 0]);
+        ctx.fillStyle = "rgba(14, 116, 144, 0.42)";
+        ctx.fill();
+        ctx.fillStyle = "#e0f2fe";
+        ctx.font = "700 13px 'PingFang HK', 'Microsoft JhengHei', sans-serif";
+        ctx.textAlign = "left";
+        ctx.fillText(
+            showEnglish ? "🔍 濾紙微觀放大鏡 (Tiny Pores)" : "🔍 濾紙微觀放大鏡（橫切面）",
+            boxX + 12,
+            boxY + 24
+        );
+
+        const inX = boxX + 6;
+        const inY = boxY + headerH + 2;
+        const inW = boxW - 12;
+        const inH = boxH - headerH - 8;
+
+        ctx.beginPath();
+        ctx.roundRect(inX, inY, inW, inH, [0, 0, 10, 10]);
+        ctx.clip();
+
+        const barrierY = inY + inH * 0.50;
+        const barrierH = 26;
+        const poreWidth = 12;
+        const numPores = 4;
+        const segmentW = (inW - numPores * poreWidth) / (numPores + 1);
+
+        const poreCenters = [];
+        for (let i = 0; i < numPores; i++) {
+            poreCenters.push(inX + segmentW * (i + 1) + poreWidth * i + poreWidth / 2);
+        }
+
+        const upperWaterFrac = getMagnifierUpperWaterFrac(state.progress);
+        const upperWaterTopY = lerp(barrierY, inY, upperWaterFrac);
+
+        if (state.progress > 0.04) {
+            const flowAlpha = upperWaterFrac > 0.02 ? 0.24 : 0.12;
+            ctx.fillStyle = `rgba(56, 189, 248, ${flowAlpha})`;
+            if (upperWaterFrac > 0.01) {
+                ctx.fillRect(inX, upperWaterTopY, inW, barrierY - upperWaterTopY);
+                if (upperWaterFrac < 0.99) {
+                    ctx.beginPath();
+                    ctx.moveTo(inX, upperWaterTopY);
+                    ctx.lineTo(inX + inW, upperWaterTopY);
+                    ctx.strokeStyle = "rgba(125, 211, 252, 0.72)";
+                    ctx.lineWidth = 1.5;
+                    ctx.stroke();
+                }
+            }
+            for (const pc of poreCenters) {
+                if (upperWaterFrac > 0.01) {
+                    ctx.fillStyle = `rgba(56, 189, 248, ${flowAlpha})`;
+                    ctx.fillRect(pc - poreWidth / 2, barrierY, poreWidth, barrierH);
+                    const dashOff = (clock * 38) % 14;
+                    ctx.strokeStyle = "rgba(125, 211, 252, 0.55)";
+                    ctx.lineWidth = 1.4;
+                    ctx.setLineDash([4, 10]);
+                    ctx.lineDashOffset = -dashOff;
+                    ctx.beginPath();
+                    ctx.moveTo(pc, Math.max(inY + 12, upperWaterTopY + 4));
+                    ctx.lineTo(pc, inY + inH - 12);
+                    ctx.stroke();
+                    ctx.setLineDash([]);
+                }
+            }
+            const bottomWaterH = (inH - (barrierY + barrierH - inY)) * clamp(state.progress * 1.15, 0.2, 1);
+            ctx.fillStyle = "rgba(56, 189, 248, 0.22)";
+            ctx.fillRect(inX, inY + inH - bottomWaterH, inW, bottomWaterH);
+        }
+
+        for (let i = 0; i <= numPores; i++) {
+            const fx = inX + i * (segmentW + poreWidth);
+            ctx.save();
+            ctx.beginPath();
+            ctx.roundRect(fx, barrierY, segmentW, barrierH, 6);
+            ctx.fillStyle = "#e2e8f0";
+            ctx.fill();
+            ctx.strokeStyle = "#94a3b8";
+            ctx.lineWidth = 1.4;
             ctx.stroke();
             ctx.restore();
         }
-        draw.beakerGlass(ctx, bW, bH, microView);
+
+        ctx.fillStyle = "#7dd3fc";
+        ctx.font = "700 11.5px 'PingFang HK', 'Microsoft JhengHei', sans-serif";
+        ctx.textAlign = "right";
+        ctx.fillText("← 濾紙有很多微細小孔", inX + inW - 6, barrierY + barrierH + 16);
+        if (showEnglish) {
+            ctx.fillStyle = "rgba(186, 230, 253, 0.8)";
+            ctx.font = "500 10px sans-serif";
+            ctx.fillText("Tiny pores in filter paper", inX + inW - 6, barrierY + barrierH + 29);
+        }
+
+        if (state.progress > 0.06) {
+            for (const b of state.zoomBlocked) {
+                if (state.progress < b.appearAt) continue;
+                const arriveProg = clamp((state.progress - b.appearAt) / 0.14, 0, 1);
+                const pc = poreCenters[b.lane];
+                const targetX = clamp(pc + b.offsetX, inX + b.radius + 4, inX + inW - b.radius - 4);
+                const targetY = barrierY - b.radius - 1 - b.stackLevel * (b.type === "large" ? 13 : 9);
+                const curY = lerp(inY + 8, targetY, easeOutQuad(arriveProg));
+                const wobble = arriveProg >= 1 && upperWaterFrac > 0.05 ? Math.sin(clock * 6 + b.phase) * 0.9 : 0;
+
+                if (b.type === "large") {
+                    draw.largeParticle(ctx, targetX, curY + wobble, b.verts, b.rot, b.color, true);
+                } else {
+                    draw.smallParticle(ctx, targetX, curY + wobble, b.radius, true);
+                }
+            }
+        }
+
+        // 繪製由上而下穿過小孔的可溶雜質與微生物（只繪製未結束且位於水層內的粒子）
+        if (state.progress > 0.04) {
+            for (const z of state.zoomStream) {
+                if (z.done || z.yNorm < 0 || z.yNorm > 1) continue;
+                const pc = poreCenters[z.lane];
+                const yPx = inY + 10 + z.yNorm * (inH - 20);
+                // 若已無上層水，確保不繪製任何高於濾紙頂部的粒子
+                if (upperWaterFrac <= 0.01 && yPx < barrierY) continue;
+
+                const distToBarrier = Math.abs(yPx - (barrierY + barrierH / 2));
+                const alignFactor = clamp(distToBarrier / 46, 0, 1);
+                const xPx = pc + z.jitterX * inW * 0.35 * alignFactor + Math.sin(clock * 3 + z.phase) * 2 * alignFactor;
+
+                if (z.type === "soluble") {
+                    draw.solubleParticle(ctx, xPx, yPx, z.r, clock, z.phase);
+                } else {
+                    const heading =
+                        state.progress >= 0.94 && z.yNorm >= 0.62
+                            ? Math.sin(clock * 1.8 + z.phase) * 0.8
+                            : Math.PI / 2 + Math.sin(clock * 5 + z.phase) * 0.18 * alignFactor;
+                    ctx.save();
+                    ctx.translate(xPx, yPx);
+                    ctx.scale(0.82, 0.82);
+                    draw.microbe(ctx, 0, 0, heading, clock, z.phase, false);
+                    ctx.restore();
+                }
+            }
+        } else {
+            ctx.fillStyle = "rgba(226, 232, 240, 0.85)";
+            ctx.font = "600 12.5px 'PingFang HK', 'Microsoft JhengHei', sans-serif";
+            ctx.textAlign = "center";
+            ctx.fillText("按下「開始過濾」觀察雜質如何", inX + inW / 2, inY + 46);
+            ctx.fillText("被濾紙小孔阻擋或穿過小孔！", inX + inW / 2, inY + 66);
+        }
+
+        ctx.fillStyle = "rgba(253, 224, 71, 0.92)";
+        ctx.font = "700 11.5px 'PingFang HK', 'Microsoft JhengHei', sans-serif";
+        ctx.textAlign = "left";
+        ctx.fillText("▲ 上層：殘渣（大、小不可溶雜質被擋）", inX + 8, inY + 18);
+
+        ctx.fillStyle = "rgba(134, 239, 172, 0.95)";
+        ctx.fillText("▼ 下層：濾液（食鹽與微生物穿過小孔）", inX + 8, inY + inH - 10);
+
         ctx.restore();
+    }
 
-        // ---------------------------------------------------------
-        // 4. 儀器與重點標註
-        // ---------------------------------------------------------
+    // 主畫布繪製
+    function render(ctx, W, H, clock) {
+        const microView = window.WaterApp.state.microView;
+        const showEnglish = window.WaterApp.state.showEnglish;
+
+        const tableY = H * 0.84;
+        ctx.fillStyle = microView ? "rgba(0,0,0,0.28)" : "rgba(15,23,42,0.08)";
+        ctx.fillRect(0, tableY, W, 3);
+
+        const compact = W < 620;
+        const showMag = state.showMagnifier && !compact;
+        const funnelCx = showMag ? W * 0.30 : W * 0.50;
+
+        const b2W = 122;
+        const b2H = 126;
+        const b2X = funnelCx - b2W / 2;
+        const b2Y = tableY - b2H + 4;
+
+        const funnelTopY = 152;
+        const funnelRimR = 46;
+        const funnelNeckY = 218;
+        const funnelStemBottomY = 264;
+
+        const spoutX = funnelCx - 36;
+        const spoutY = 100;
+        const pourActive = state.progress > 0.02 && state.progress < 0.88;
+        const tiltFactor =
+            state.progress < 0.08
+                ? smoothstep(state.progress / 0.08)
+                : state.progress <= 0.84
+                    ? 1
+                    : 1 - smoothstep((state.progress - 0.84) / 0.12);
+        const sourceAngle = lerp(0.08, 0.72, tiltFactor);
+        const sourceFill = clamp(0.82 * (1 - clamp(state.progress / 0.86, 0, 1)), 0.03, 0.82);
+
+        const funnelFill =
+            state.progress < 0.18
+                ? smoothstep(state.progress / 0.18) * 0.62
+                : state.progress <= 0.78
+                    ? 0.62
+                    : 0.62 * (1 - smoothstep((state.progress - 0.78) / 0.20));
+
+        const filtrateFill = clamp((state.progress - 0.10) / 0.88, 0, 1) * 0.74;
+
+        const rodContactX = spoutX + 3;
+        const rodContactY = spoutY + 2;
+        const rodBotX = funnelCx - 4;
+        const rodBotY = funnelTopY + 34;
+        const rdx = rodBotX - rodContactX;
+        const rdy = rodBotY - rodContactY;
+        const rodTopX = rodContactX - rdx * 0.20;
+        const rodTopY = rodContactY - rdy * 0.20;
+
+        drawFiltrateBeaker(ctx, b2X, b2Y, b2W, b2H, filtrateFill, clock);
+
+        const liquidBTopY = b2Y + b2H - 7 - (b2H - 18) * filtrateFill;
+        for (const d of state.drops) {
+            if (!d.active) continue;
+            const dy = lerp(funnelStemBottomY + 4, Math.max(funnelStemBottomY + 14, liquidBTopY), d.yFrac);
+            ctx.save();
+            ctx.beginPath();
+            ctx.moveTo(funnelCx, dy - 7);
+            ctx.quadraticCurveTo(funnelCx + 4.5, dy + 2, funnelCx, dy + 5);
+            ctx.quadraticCurveTo(funnelCx - 4.5, dy + 2, funnelCx, dy - 7);
+            ctx.fillStyle = microView ? "rgba(56, 189, 248, 0.9)" : "rgba(125, 211, 252, 0.92)";
+            ctx.fill();
+            ctx.restore();
+        }
+
         ctx.save();
-        const labelColor = microView ? "#e2e8f0" : "#1e293b";
-        const subColor = microView ? "#94a3b8" : "#64748b";
-
-        const tagX = cx + funnelTopHalfW + 18;
-        const tagY = funnelTopY + 46;
-        ctx.strokeStyle = microView ? "#94a3b8" : "#64748b";
-        ctx.lineWidth = 1.2;
         ctx.beginPath();
-        ctx.moveTo(tagX - 6, tagY - 4);
-        ctx.lineTo(cx + funnelTopHalfW * 0.62, tagY + 4);
+        ctx.moveTo(funnelCx - funnelRimR + 5, funnelTopY - 4);
+        ctx.lineTo(funnelCx + funnelRimR - 5, funnelTopY - 4);
+        ctx.lineTo(funnelCx, funnelNeckY - 2);
+        ctx.closePath();
+        ctx.fillStyle = microView ? "#cbd5e1" : "#ffffff";
+        ctx.fill();
+        ctx.strokeStyle = "#94a3b8";
+        ctx.lineWidth = 1.5;
         ctx.stroke();
 
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(funnelCx - funnelRimR + 7, funnelTopY - 2);
+        ctx.lineTo(funnelCx + funnelRimR - 7, funnelTopY - 2);
+        ctx.lineTo(funnelCx, funnelNeckY - 3);
+        ctx.closePath();
+        ctx.clip();
+
+        if (funnelFill > 0.01) {
+            const poolTopY = lerp(funnelNeckY - 4, funnelTopY + 12, funnelFill);
+            ctx.fillStyle = microView ? "rgba(56, 189, 248, 0.34)" : "rgba(176, 140, 84, 0.85)";
+            ctx.fillRect(funnelCx - funnelRimR, poolTopY, funnelRimR * 2, funnelNeckY - poolTopY + 4);
+        }
+
+        const resRatio = clamp((state.progress - 0.08) / 0.82, 0, 1);
+        if (resRatio > 0.02) {
+            const resTopY = lerp(funnelNeckY - 5, funnelNeckY - 32, resRatio);
+            const resGrad = ctx.createLinearGradient(0, resTopY, 0, funnelNeckY);
+            resGrad.addColorStop(0, "rgba(164, 118, 62, 0.88)");
+            resGrad.addColorStop(1, "#6b4423");
+            ctx.fillStyle = resGrad;
+            ctx.fillRect(funnelCx - funnelRimR, resTopY, funnelRimR * 2, funnelNeckY - resTopY + 2);
+
+            for (const r of state.residueParticles) {
+                if (state.progress < r.appearAt) continue;
+                const py = lerp(funnelNeckY - 7, funnelNeckY - 30, r.depth * resRatio);
+                const halfW = ((funnelNeckY - py) / (funnelNeckY - funnelTopY)) * (funnelRimR - 8);
+                const px = funnelCx + r.spread * halfW * 0.78;
+                if (r.type === "large") {
+                    draw.largeParticle(ctx, px, py, r.verts, r.rot, r.color, microView);
+                } else {
+                    draw.smallParticle(ctx, px, py, r.r, microView);
+                }
+            }
+        }
+        ctx.restore();
+
+        ctx.beginPath();
+        ctx.moveTo(funnelCx - funnelRimR, funnelTopY);
+        ctx.lineTo(funnelCx - 6, funnelNeckY);
+        ctx.lineTo(funnelCx - 6, funnelStemBottomY);
+        ctx.moveTo(funnelCx + funnelRimR, funnelTopY);
+        ctx.lineTo(funnelCx + 6, funnelNeckY);
+        ctx.lineTo(funnelCx + 6, funnelStemBottomY - 8);
+        ctx.lineTo(funnelCx - 6, funnelStemBottomY);
+        ctx.strokeStyle = microView ? "#94a3b8" : "#475569";
+        ctx.lineWidth = 2.6;
+        ctx.lineJoin = "round";
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.ellipse(funnelCx, funnelTopY, funnelRimR, 6, 0, 0, Math.PI * 2);
+        ctx.strokeStyle = microView ? "rgba(148,163,184,0.65)" : "rgba(71,85,105,0.5)";
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+        ctx.restore();
+
+        if (pourActive) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.moveTo(spoutX, spoutY + 1);
+            ctx.lineTo(rodContactX + 1, rodContactY + 2);
+            ctx.lineTo(rodBotX + 2, rodBotY);
+            ctx.strokeStyle = microView ? "rgba(56, 189, 248, 0.78)" : "rgba(176, 140, 84, 0.88)";
+            ctx.lineWidth = 5.5;
+            ctx.lineCap = "round";
+            ctx.lineJoin = "round";
+            ctx.stroke();
+            ctx.restore();
+        }
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(rodTopX, rodTopY);
+        ctx.lineTo(rodBotX, rodBotY);
+        ctx.strokeStyle = microView ? "#bae6fd" : "#94a3b8";
+        ctx.lineWidth = 4;
+        ctx.lineCap = "round";
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(rodTopX + 1, rodTopY);
+        ctx.lineTo(rodBotX + 1, rodBotY);
+        ctx.strokeStyle = "rgba(255,255,255,0.75)";
+        ctx.lineWidth = 1.3;
+        ctx.stroke();
+        ctx.restore();
+
+        drawSourceBeakerBySpout(ctx, spoutX, spoutY, 76, 86, sourceAngle, sourceFill, clock);
+
+        ctx.save();
+        const labelColor = microView ? "#e2e8f0" : "#334155";
+        const subColor = microView ? "#94a3b8" : "#64748b";
+
         ctx.textAlign = "left";
-        ctx.font = "700 12.5px 'PingFang HK', 'Microsoft JhengHei', sans-serif";
+        ctx.font = "700 12px 'PingFang HK', 'Microsoft JhengHei', sans-serif";
         ctx.fillStyle = labelColor;
-        ctx.fillText(p > 0.25 ? "濾紙與殘渣（所有不可溶雜質）" : "濾紙 (Filter paper)", tagX, tagY);
+        ctx.fillText("玻璃棒（引流）", rodContactX + 16, rodContactY + 16);
         if (showEnglish) {
             ctx.fillStyle = subColor;
             ctx.font = "500 10.5px sans-serif";
-            ctx.fillText(p > 0.25 ? "Filter paper & residue" : "Traps all insoluble impurities", tagX, tagY + 15);
+            ctx.fillText("Glass rod", rodContactX + 16, rodContactY + 30);
         }
 
-        ctx.fillStyle = labelColor;
-        ctx.font = "700 12.5px 'PingFang HK', 'Microsoft JhengHei', sans-serif";
-        ctx.fillText(showEnglish ? "漏斗 (Filter funnel)" : "漏斗", tagX, funnelConeBotY - 8);
+        const leftTagX = funnelCx - 66;
+        const leftTagY = 204;
+        ctx.strokeStyle = microView ? "rgba(148,163,184,0.55)" : "rgba(100,116,139,0.5)";
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(leftTagX + 4, leftTagY - 4);
+        ctx.lineTo(funnelCx - 16, 198);
+        ctx.stroke();
 
-        ctx.textAlign = "center";
-        ctx.font = "700 13px 'PingFang HK', 'Microsoft JhengHei', sans-serif";
-        ctx.fillStyle = labelColor;
-        ctx.fillText(p > 0.08 ? "濾液（清澈但仍含可溶雜質與微生物）" : "接收燒杯", cx, tableY + 21);
+        ctx.textAlign = "right";
+        ctx.font = "700 12px 'PingFang HK', 'Microsoft JhengHei', sans-serif";
+        ctx.fillStyle = state.progress >= 0.2 ? (microView ? "#fde68a" : "#92400e") : labelColor;
+        ctx.fillText(state.progress >= 0.2 ? "濾紙與殘渣" : "濾紙與漏斗", leftTagX, leftTagY);
         if (showEnglish) {
             ctx.fillStyle = subColor;
-            ctx.font = "500 11px sans-serif";
-            ctx.fillText(p > 0.08 ? "Filtrate (Still contains soluble impurities & microorganisms)" : "Receiving beaker", cx, tableY + 37);
-        }
-
-        if (microView && p > 0.25) {
-            const warnX = bX + bW + 16;
-            const warnY = bY + bH * 0.42;
-            if (warnX + 168 < W) {
-                ctx.beginPath();
-                ctx.roundRect(warnX, warnY, 166, 44, 8);
-                ctx.fillStyle = "rgba(220, 38, 38, 0.9)";
-                ctx.fill();
-                ctx.fillStyle = "#ffffff";
-                ctx.textAlign = "left";
-                ctx.font = "700 11.5px 'PingFang HK', 'Microsoft JhengHei', sans-serif";
-                ctx.fillText("⚠️ 仍含可溶雜質與微生物", warnX + 10, warnY + 18);
-                ctx.font = "600 10.5px 'PingFang HK', 'Microsoft JhengHei', sans-serif";
-                ctx.fillText("不可直接飲用！", warnX + 10, warnY + 35);
-            }
+            ctx.font = "500 10.5px sans-serif";
+            ctx.fillText(state.progress >= 0.2 ? "Filter paper & Residue" : "Filter paper & Funnel", leftTagX, leftTagY + 14);
         }
         ctx.restore();
 
-        // ---------------------------------------------------------
-        // 5. 若濾紙微觀放大鏡開啟，同步繪製微觀動畫
-        // ---------------------------------------------------------
-        if (state.activeModal === "filter") {
-            renderFilterZoomModal(clock);
+        if (showMag) {
+            const magW = Math.min(315, W * 0.42);
+            const magH = H - 56;
+            const magX = W - magW - 14;
+            const magY = 28;
+            drawPoreMagnifier(ctx, magX, magY, magW, magH, funnelCx + 18, 192, clock);
         }
     }
 
-    function prepModalCanvas(canvasEl) {
-        if (!canvasEl) return null;
-        const rect = canvasEl.getBoundingClientRect();
-        if (rect.width < 10 || rect.height < 10) return null;
-        const dpr = window.devicePixelRatio || 1;
-        const tw = Math.round(rect.width * dpr);
-        const th = Math.round(rect.height * dpr);
-        if (canvasEl.width !== tw || canvasEl.height !== th) {
-            canvasEl.width = tw;
-            canvasEl.height = th;
-        }
-        const c = canvasEl.getContext("2d");
-        c.setTransform(dpr, 0, 0, dpr, 0, 0);
-        c.clearRect(0, 0, rect.width, rect.height);
-        return { c, W: rect.width, H: rect.height };
-    }
-
-    // =========================================================================
-    // 彈出視窗：濾紙微觀放大鏡（完結時保留大量微生物和可溶雜質在下方水中）
-    // =========================================================================
-    function renderFilterZoomModal(clock) {
-        const info = prepModalCanvas(ui.filterCanvas);
-        if (!info) return;
-        const { c, W, H } = info;
-        const microView = window.WaterApp.state.microView;
-        const zp = state.zoomProgress;
-
-        // 背景
-        c.fillStyle = microView ? "#0f172a" : "#f8fafc";
-        c.fillRect(0, 0, W, H);
-
-        const padX = 24;
-        const basinW = W - padX * 2;
-        const upperTopY = 34;
-        const filterTopY = H * 0.36;
-        const filterBotY = H * 0.44;
-        const lowerBotY = H - 36;
-        const upperH = filterTopY - upperTopY;
-        const lowerH = lowerBotY - filterBotY;
-
-        // ---------------------------------------------------------
-        // 1. 上方水層（未過濾泥水）與下方水層（濾液）背景
-        // ---------------------------------------------------------
-        const upperDrop = zp * (upperH * 0.34);
-        const curUpperTop = upperTopY + upperDrop;
-
-        c.fillStyle = microView ? "rgba(56, 189, 248, 0.16)" : "rgba(217, 185, 134, 0.34)";
-        c.fillRect(padX, curUpperTop, basinW, filterTopY - curUpperTop);
-
-        // 下方水層（濾液區：清澈透亮，清楚展示保留的大量微生物與可溶雜質）
-        const lowerGrad = c.createLinearGradient(0, filterBotY, 0, lowerBotY);
-        if (microView) {
-            lowerGrad.addColorStop(0, "rgba(14, 165, 233, 0.18)");
-            lowerGrad.addColorStop(1, "rgba(2, 132, 199, 0.32)");
-        } else {
-            lowerGrad.addColorStop(0, "rgba(240, 249, 255, 0.65)");
-            lowerGrad.addColorStop(1, "rgba(224, 242, 254, 0.80)");
-        }
-        c.fillStyle = lowerGrad;
-        c.fillRect(padX, filterBotY, basinW, lowerH);
-
-        // ---------------------------------------------------------
-        // 2. 中層濾紙纖維與 5 道微孔（Pores）
-        // ---------------------------------------------------------
-        const poreXs = [0.20, 0.35, 0.50, 0.65, 0.80];
-        const poreHalfW = 12;
-
-        // 繪製濾紙纖維段（與容器左右內緣 padX ~ padX + basinW 精準對齊）
-        const edges = [padX];
-        for (const pxFrac of poreXs) {
-            const px = padX + pxFrac * basinW;
-            edges.push(px - poreHalfW, px + poreHalfW);
-        }
-        edges.push(padX + basinW);
-
-        for (let i = 0; i < edges.length; i += 2) {
-            const segX = edges[i];
-            const segW = edges[i + 1] - segX;
-            if (segW <= 1) continue;
-
-            c.save();
-            c.beginPath();
-            c.roundRect(segX, filterTopY, segW, filterBotY - filterTopY, 5);
-            c.fillStyle = microView ? "#334155" : "#fef3c7";
-            c.fill();
-            c.strokeStyle = microView ? "#94a3b8" : "#d97706";
-            c.lineWidth = 1.6;
-            c.stroke();
-
-            // 纖維紋理線
-            c.strokeStyle = microView ? "rgba(203, 213, 225, 0.35)" : "rgba(180, 83, 9, 0.25)";
-            c.lineWidth = 1.1;
-            c.beginPath();
-            c.moveTo(segX + 5, (filterTopY + filterBotY) / 2 - 2);
-            c.lineTo(segX + segW - 5, (filterTopY + filterBotY) / 2 + 2);
-            c.stroke();
-            c.restore();
-        }
-
-        // 微孔內向下水流指示小箭頭
-        c.fillStyle = microView ? "rgba(125, 211, 252, 0.55)" : "rgba(2, 132, 199, 0.45)";
-        const arrowShift = (clock * 18) % 14;
-        for (const pxFrac of poreXs) {
-            const px = padX + pxFrac * basinW;
-            const ay = filterTopY + 4 + arrowShift;
-            if (ay < filterBotY - 3) {
-                c.beginPath();
-                c.moveTo(px, ay + 4);
-                c.lineTo(px - 3.5, ay - 2);
-                c.lineTo(px + 3.5, ay - 2);
-                c.closePath();
-                c.fill();
-            }
-        }
-
-        // ---------------------------------------------------------
-        // 3. 繪製四種粒子：
-        //    (A) 較大及較小不可溶雜質 -> 全數阻隔在濾紙上方
-        //    (B) 60 粒可溶雜質與 28 隻微生物 -> 穿過微孔並全數保留在下方水層
-        // ---------------------------------------------------------
-        // (A1) 較大的不可溶雜質
-        for (const item of state.zoomLarge) {
-            const moveFrac = smoothstep(clamp(zp / item.arriveAt, 0, 1));
-            const xFrac = lerp(item.startX, item.targetX, moveFrac);
-            const startY = upperTopY + item.startY * (upperH - 26);
-            const stopY = filterTopY - item.boundR - 1;
-            const py = lerp(startY, stopY, moveFrac);
-            const px = padX + xFrac * basinW;
-            draw.largeParticle(c, px, py, item.verts, item.rot, item.color, microView);
-        }
-
-        // (A2) 較小的不可溶雜質（卡在微孔上方）
-        for (const item of state.zoomSmall) {
-            const moveFrac = smoothstep(clamp(zp / item.arriveAt, 0, 1));
-            const xFrac = lerp(item.startX, item.targetX, moveFrac);
-            const startY = upperTopY + item.startY * (upperH - 18);
-            const stopY = filterTopY - item.r - 1;
-            const py = lerp(startY, stopY, moveFrac);
-            const px = padX + xFrac * basinW;
-            draw.smallParticle(c, px, py, item.r, microView);
-        }
-
-        // (B1) 可溶雜質（60 粒全數穿過微孔並永久保留在下方水中）
-        for (const item of state.zoomSoluble) {
-            let px, py;
-            if (zp < item.passStart) {
-                const preFrac = clamp(zp / Math.max(0.05, item.passStart), 0, 1);
-                const xFrac = lerp(item.startX, item.poreX, preFrac * 0.75);
-                const startY = upperTopY + item.startY * (upperH - 16);
-                py = lerp(startY, filterTopY - 6, preFrac);
-                px = padX + xFrac * basinW;
-            } else if (zp < item.passStart + item.passDur) {
-                const u = (zp - item.passStart) / item.passDur;
-                if (u < 0.45) {
-                    const poreU = u / 0.45;
-                    px = padX + item.poreX * basinW + Math.sin(clock * 6 + item.phase) * 2;
-                    py = lerp(filterTopY - 6, filterBotY + 8, poreU);
-                } else {
-                    const spreadU = smoothstep((u - 0.45) / 0.55);
-                    const xFrac = lerp(item.poreX, item.lowerX, spreadU);
-                    const targetY = filterBotY + 10 + item.lowerY * (lowerH - 20);
-                    px = padX + xFrac * basinW;
-                    py = lerp(filterBotY + 8, targetY, spreadU);
-                }
-            } else {
-                const driftX = Math.sin(clock * 1.8 + item.phase) * 3.0;
-                const driftY = Math.cos(clock * 1.5 + item.phase) * 2.4;
-                px = clamp(padX + item.lowerX * basinW + driftX, padX + 8, padX + basinW - 8);
-                py = clamp(filterBotY + 10 + item.lowerY * (lowerH - 20) + driftY, filterBotY + 8, lowerBotY - 8);
-            }
-            draw.solubleParticle(c, px, py, item.r, clock, item.phase);
-        }
-
-        // (B2) 微生物（28 隻全數穿過微孔並永久保留在下方水中持續游動）
-        for (const m of state.zoomMicrobes) {
-            let px, py, heading;
-            if (zp < m.passStart) {
-                const preFrac = clamp(zp / Math.max(0.05, m.passStart), 0, 1);
-                const xFrac = lerp(m.startX, m.poreX, preFrac * 0.8);
-                const startY = upperTopY + m.startY * (upperH - 20);
-                py = lerp(startY, filterTopY - 10, preFrac);
-                px = padX + xFrac * basinW;
-                heading = Math.PI / 2 + Math.sin(clock * 4 + m.phase) * 0.25;
-            } else if (zp < m.passStart + m.passDur) {
-                const u = (zp - m.passStart) / m.passDur;
-                if (u < 0.55) {
-                    const poreU = u / 0.55;
-                    px = padX + m.poreX * basinW;
-                    py = lerp(filterTopY - 10, filterBotY + 14, poreU);
-                    heading = Math.PI / 2;
-                } else {
-                    const swimU = smoothstep((u - 0.55) / 0.45);
-                    const targetX = padX + m.nx * basinW;
-                    const targetY = filterBotY + 14 + m.ny * (lowerH - 28);
-                    px = lerp(padX + m.poreX * basinW, targetX, swimU);
-                    py = lerp(filterBotY + 14, targetY, swimU);
-                    heading = Math.atan2(targetY - (filterBotY + 14), targetX - (padX + m.poreX * basinW));
-                }
-            } else {
-                px = padX + m.nx * basinW;
-                py = filterBotY + 14 + m.ny * (lowerH - 28);
-                heading = m.heading;
-            }
-
-            c.save();
-            c.translate(px, py);
-            c.scale(0.85, 0.85);
-            draw.microbe(c, 0, 0, heading, clock, m.phase, false);
-            c.restore();
-        }
-
-        // ---------------------------------------------------------
-        // 4. 容器外框與區域文字標註（不遮擋水層內任何粒子）
-        // ---------------------------------------------------------
-        c.strokeStyle = microView ? "#64748b" : "#94a3b8";
-        c.lineWidth = 2;
-        c.strokeRect(padX, upperTopY, basinW, lowerBotY - upperTopY);
-
-        c.font = "700 12px 'PingFang HK', 'Microsoft JhengHei', sans-serif";
-        c.textAlign = "left";
-        c.fillStyle = microView ? "#fde68a" : "#92400e";
-        c.fillText("▲ 濾紙上方（殘渣）：大、小不可溶雜質均大於微孔，全被阻隔", padX + 4, 22);
-
-        c.fillStyle = microView ? "#7dd3fc" : "#0369a1";
-        if (zp >= 0.99) {
-            c.fillText(
-                `✅ 過濾完結：下方濾液保留 ${ZOOM_SOLUBLE_COUNT} 粒可溶雜質與 ${ZOOM_MICROBE_COUNT} 隻活躍微生物（均小於微孔）`,
-                padX + 4,
-                lowerBotY + 22
-            );
-        } else {
-            c.fillText("▼ 濾紙下方（濾液）：可溶雜質與微生物均小於微孔，穿過並保留在水中", padX + 4, lowerBotY + 22);
-        }
-    }
-
-    // 更新右側雜質檢查表與實驗引導提示
+    // 更新右側雜質檢查表、迷思挑戰卡片與右上角實驗引導
     function updateStatusAndTips() {
         const p = state.progress;
         const microView = window.WaterApp.state.microView;
 
-        if (p < 0.04) {
+        if (p < 0.05) {
             ui.stLarge.innerHTML = '<span class="pill pill-wait">尚未過濾</span>';
             ui.stSmall.innerHTML = '<span class="pill pill-wait">尚未過濾</span>';
             ui.stSoluble.innerHTML = '<span class="pill pill-wait">尚未過濾</span>';
             ui.stMicrobe.innerHTML = '<span class="pill pill-wait">尚未過濾</span>';
         } else if (p < 0.96) {
-            ui.stLarge.innerHTML = '<span class="pill pill-yes">✓ 阻隔在濾紙上</span>';
-            ui.stSmall.innerHTML = '<span class="pill pill-yes">✓ 阻隔在濾紙上</span>';
-            ui.stSoluble.innerHTML = '<span class="pill pill-no">✗ 穿過濾紙進入濾液</span>';
-            ui.stMicrobe.innerHTML = '<span class="pill pill-no">✗ 穿過濾紙進入濾液</span>';
+            ui.stLarge.innerHTML = '<span class="pill pill-yes">✓ 被小孔阻擋（殘渣）</span>';
+            ui.stSmall.innerHTML = '<span class="pill pill-yes">✓ 被小孔阻擋（殘渣）</span>';
+            ui.stSoluble.innerHTML = '<span class="pill pill-no">✗ 正穿過小孔進濾液</span>';
+            ui.stMicrobe.innerHTML = '<span class="pill pill-no">✗ 正穿過小孔進濾液</span>';
         } else {
-            ui.stLarge.innerHTML = '<span class="pill pill-yes">✓ 已移除（留在濾紙上）</span>';
-            ui.stSmall.innerHTML = '<span class="pill pill-yes">✓ 已移除（留在濾紙上）</span>';
-            ui.stSoluble.innerHTML = '<span class="pill pill-no">✗ 不能移除（留在濾液中）</span>';
-            ui.stMicrobe.innerHTML = '<span class="pill pill-no">✗ 不能移除（在濾液中游動）</span>';
+            ui.stLarge.innerHTML = '<span class="pill pill-yes">✓ 已移除（留在殘渣）</span>';
+            ui.stSmall.innerHTML = '<span class="pill pill-yes">✓ 已移除（留在殘渣）</span>';
+            ui.stSoluble.innerHTML = '<span class="pill pill-no">✗ 無法移除（在濾液中）</span>';
+            ui.stMicrobe.innerHTML = '<span class="pill pill-no">✗ 無法移除（在濾液中）</span>';
         }
 
-        if (p < 0.04) {
+        const showQuiz = p >= 0.95;
+        ui.quizCard.style.display = showQuiz ? "block" : "none";
+        if (showQuiz) {
+            renderQuizFeedback();
+        }
+
+        if (p < 0.05) {
             setTip(
                 "<strong>💡 過濾法實驗引導</strong>" +
-                "按<strong>「▶ 開始過濾」</strong>觀察泥水通過濾紙的過程；亦可點擊<strong>「🔍 放大濾紙（微觀過濾原理）」</strong>，看看為甚麼只有部分物質能穿過濾紙微孔！"
+                "先按<strong>「🔎 觀察濾紙小孔」</strong>認識濾紙表面放大後的結構，再按「開始過濾」，留意右側放大鏡如何分離 4 種雜質！"
             );
-        } else if (p < 0.96) {
+        } else if (p < 0.95) {
             setTip(
-                "<strong>⏳ 正在進行過濾⋯⋯</strong>" +
-                "大、小的不可溶雜質都被阻隔在濾紙上形成<strong>殘渣</strong>；開啟<strong>「🔬 顯微透視鏡」</strong>，可看到<strong>可溶雜質</strong>和<strong>微生物</strong>正穿過濾紙進入下方濾液！",
+                "<strong>🔍 正在過濾：留意玻璃棒與濾紙小孔</strong>" +
+                "泥水沿玻璃棒順暢流入漏斗（防濺）；濾紙上的微細小孔阻擋了<strong>較大與較小的不可溶雜質</strong>，留在紙上形成<strong>殘渣</strong>。",
                 "blue"
             );
         } else if (microView) {
             setTip(
-                "<strong>⚠️ 過濾完成！留意下方清澈濾液</strong>" +
-                "在顯微透視鏡下，下方濾液雖然肉眼看來清澈，但<strong>仍保留大量可溶雜質與活躍游動的微生物</strong>，因此<strong>不可直接飲用</strong>！",
+                "<strong>🔬 破除迷思：清澈的水 ≠ 純水！</strong>" +
+                "開啟顯微透視鏡後可見，清澈的濾液仍充滿<strong>可溶雜質</strong>與游動中的<strong>微生物</strong>，因它們比濾紙小孔更細小！因此濾液<strong>不可直接飲用</strong>。",
                 "teal"
             );
         } else {
             setTip(
-                "<strong>✅ 過濾完成！得到清澈的濾液</strong>" +
-                "所有不可溶雜質已留在濾紙上。請開啟右上角<strong>「🔬 顯微透視鏡」</strong>或點擊<strong>「🔍 放大濾紙」</strong>，檢查濾液裡還剩下甚麼！",
-                "teal"
+                "<strong>🤔 過濾完成！看看下方燒杯 B 的濾液</strong>" +
+                "肉眼所見，濾液已經變得<strong>完全清澈透明</strong>！請先回答左方的「迷思大挑戰」，再開啟<strong>「🔬 顯微透視鏡」</strong>驗證你的答案！",
+                "blue"
             );
         }
     }
 
-    function syncControlsUI() {
-        ui.phaseBadge.textContent =
-            state.progress >= 1
-                ? "✅ 狀態：過濾完成（已得濾液）"
-                : state.isPlaying
-                    ? "💧 狀態：過濾進行中"
-                    : "⏸ 狀態：準備就緒";
+    function renderQuizFeedback() {
+        const microView = window.WaterApp.state.microView;
+        ui.quizBtnYes.classList.toggle("selected-wrong", state.quizAnswer === "yes");
+        ui.quizBtnNo.classList.toggle("selected-right", state.quizAnswer === "no");
 
+        if (!state.quizAnswer) {
+            ui.quizFeedback.style.display = "none";
+            return;
+        }
+
+        ui.quizFeedback.style.display = "block";
+        if (state.quizAnswer === "yes") {
+            ui.quizFeedback.className = "quiz-feedback wrong";
+            ui.quizFeedback.innerHTML = microView
+                ? "<strong>❌ 再仔細看看顯微畫面！</strong>雖然肉眼看很清澈，但顯微透視鏡顯示濾液中仍有大量<strong>可溶雜質</strong>和<strong>微生物（細菌）</strong>，直接飲用可能會引致腸胃不適！"
+                : '<strong>⚠️ 這是很常見的迷思！</strong>水看起來清澈，只代表「不可溶雜質」已被移除。試按下按鈕開啟顯微透視鏡，看看清澈的濾液裡隱藏着甚麼？ <button type="button" id="m2OpenMicroBtn" class="mini-action-btn">🔬 開啟顯微透視鏡檢查</button>';
+        } else {
+            ui.quizFeedback.className = "quiz-feedback right";
+            ui.quizFeedback.innerHTML = microView
+                ? "<strong>✅ 答對了！科學判斷非常準確！</strong>從顯微透視鏡可見，體積比濾紙小孔更小的<strong>可溶雜質</strong>與<strong>微生物</strong>都穿過了濾紙進入濾液，所以濾液仍不能直接飲用。"
+                : '<strong>✅ 答對了！清澈的水不等於可以安全飲用。</strong>點擊按鈕開啟顯微透視鏡，親自找出躲在清澈濾液中的兩種雜質吧！ <button type="button" id="m2OpenMicroBtn" class="mini-action-btn">🔬 開啟顯微透視鏡驗證</button>';
+        }
+
+        const openBtn = document.getElementById("m2OpenMicroBtn");
+        if (openBtn) {
+            openBtn.addEventListener("click", () => {
+                if (!window.WaterApp.state.microView) {
+                    window.WaterApp.dom.microToggle.click();
+                }
+            });
+        }
+    }
+
+    function syncControlsUI() {
         ui.playBtn.innerHTML = state.isPlaying
             ? '⏸ 暫停過濾 <span class="en">Pause</span>'
             : state.progress >= 1
                 ? '🔁 重新播放 <span class="en">Replay</span>'
-                : '▶ 開始過濾 <span class="en">Filter</span>';
+                : '▶ 開始過濾 <span class="en">Start</span>';
 
-        ui.noteBtn.innerHTML = state.noteOpen
-            ? '📖 收合考試重點 <span class="en">Hide</span>'
-            : '📖 考點：濾液可否直接飲用？ <span class="en">Key Note</span>';
+        ui.magBtn.innerHTML = state.showMagnifier
+            ? '🔍 橫切面放大鏡：開 <span class="en">Zoom On</span>'
+            : '🔍 橫切面放大鏡：關 <span class="en">Zoom Off</span>';
     }
 
-    function openFilterModal() {
-        state.activeModal = "filter";
-        initFilterZoomParticles();
-        ui.modalFilter.classList.add("open");
+    function buildFlatFilterPaperSVG() {
+        return `
+      <svg viewBox="0 0 680 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="放平的圓形濾紙與放大微細小孔對照圖">
+        <defs>
+          <radialGradient id="paperGrad" cx="42%" cy="38%" r="65%">
+            <stop offset="0%" stop-color="#ffffff"/>
+            <stop offset="100%" stop-color="#e2e8f0"/>
+          </radialGradient>
+          <linearGradient id="zoomBg" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#0f172a"/>
+            <stop offset="100%" stop-color="#1e293b"/>
+          </linearGradient>
+          <clipPath id="zoomCircleClip">
+            <circle cx="430" cy="148" r="106"/>
+          </clipPath>
+        </defs>
+
+        <text x="128" y="28" text-anchor="middle" font-size="14" font-weight="700" fill="#1e293b">
+          ① 放平的濾紙（肉眼所見）
+        </text>
+        <circle cx="128" cy="148" r="88" fill="url(#paperGrad)" stroke="#94a3b8" stroke-width="2"/>
+        <line x1="40" y1="148" x2="216" y2="148" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="4 4"/>
+        <line x1="128" y1="60" x2="128" y2="236" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="4 4"/>
+        <text x="128" y="262" text-anchor="middle" font-size="12.5" fill="#475569">
+          肉眼看似一張平滑密實的白紙
+        </text>
+        <text x="128" y="280" text-anchor="middle" font-size="11.5" fill="#64748b">
+          Flat filter paper (naked eye)
+        </text>
+
+        <circle cx="164" cy="134" r="15" fill="rgba(56,189,248,0.18)" stroke="#0ea5e9" stroke-width="2.2"/>
+        <line x1="173" y1="121" x2="368" y2="58" stroke="#0ea5e9" stroke-width="1.8" stroke-dasharray="5 4"/>
+        <line x1="173" y1="147" x2="368" y2="238" stroke="#0ea5e9" stroke-width="1.8" stroke-dasharray="5 4"/>
+        <text x="266" y="138" text-anchor="middle" font-size="12" font-weight="700" fill="#0284c7">顯微放大</text>
+        <text x="266" y="155" text-anchor="middle" font-size="11" fill="#0369a1">Zoom In ×500</text>
+
+        <text x="430" y="28" text-anchor="middle" font-size="14" font-weight="700" fill="#0f4c75">
+          ② 放大觀察：濾紙有很多微細小孔
+        </text>
+
+        <circle cx="430" cy="148" r="108" fill="url(#zoomBg)" stroke="#38bdf8" stroke-width="3.2"/>
+
+        <g clip-path="url(#zoomCircleClip)">
+          <g stroke="#e2e8f0" stroke-width="13" stroke-linecap="round" opacity="0.92">
+            <path d="M312 88 Q430 82 548 90" fill="none"/>
+            <path d="M312 128 Q430 133 548 126" fill="none"/>
+            <path d="M312 168 Q430 163 548 170" fill="none"/>
+            <path d="M312 208 Q430 213 548 206" fill="none"/>
+            <path d="M370 32 Q366 148 372 264" fill="none"/>
+            <path d="M410 32 Q415 148 408 264" fill="none"/>
+            <path d="M450 32 Q445 148 452 264" fill="none"/>
+            <path d="M490 32 Q494 148 488 264" fill="none"/>
+          </g>
+          <g stroke="#f8fafc" stroke-width="3" stroke-linecap="round" opacity="0.65">
+            <path d="M312 86 Q430 80 548 88" fill="none"/>
+            <path d="M312 126 Q430 131 548 124" fill="none"/>
+            <path d="M312 166 Q430 161 548 168" fill="none"/>
+            <path d="M370 32 Q366 148 372 264" fill="none"/>
+            <path d="M450 32 Q445 148 452 264" fill="none"/>
+          </g>
+
+          <g transform="translate(388, 108)">
+            <polygon points="-22,-8 -8,-21 15,-16 23,4 9,20 -16,16" fill="#8b5a2b" stroke="#f5d0a9" stroke-width="1.8"/>
+            <circle cx="18" cy="-16" r="9" fill="#dc2626"/>
+            <path d="M14,-20 L22,-12 M22,-20 L14,-12" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/>
+          </g>
+
+          <g transform="translate(468, 108)">
+            <circle cx="0" cy="0" r="15" fill="#facc15" stroke="#fef08a" stroke-width="1.8"/>
+            <circle cx="13" cy="-12" r="8.5" fill="#dc2626"/>
+            <path d="M9.5,-15.5 L16.5,-8.5 M16.5,-15.5 L9.5,-8.5" stroke="#fff" stroke-width="2" stroke-linecap="round"/>
+          </g>
+
+          <g transform="translate(390, 187)">
+            <polygon points="0,-7 5.5,0 0,7 -5.5,0" fill="#7dd3fc" stroke="#e0f2fe" stroke-width="1.2"/>
+            <circle cx="13" cy="-10" r="8" fill="#16a34a"/>
+            <path d="M9.5,-10 L12,-7.5 L16.5,-12.5" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </g>
+
+          <g transform="translate(470, 187)">
+            <path d="M-6,1 Q-10,-3 -13,1" fill="none" stroke="#86efac" stroke-width="1.6" stroke-linecap="round"/>
+            <ellipse cx="0" cy="1" rx="6.5" ry="3.8" fill="#4ade80" stroke="#15803d" stroke-width="1"/>
+            <circle cx="2.5" cy="0.5" r="1" fill="#064e3b"/>
+            <circle cx="13" cy="-10" r="8" fill="#16a34a"/>
+            <path d="M9.5,-10 L12,-7.5 L16.5,-12.5" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </g>
+        </g>
+
+        <g transform="translate(556, 76)" font-size="12" font-weight="700">
+          <rect x="0" y="0" width="114" height="58" rx="8" fill="#fef2f2" stroke="#fecaca"/>
+          <text x="10" y="21" fill="#b91c1c">❌ 比小孔大</text>
+          <text x="10" y="39" font-size="11" font-weight="500" fill="#7f1d1d">較大 &amp; 較小</text>
+          <text x="10" y="52" font-size="11" font-weight="500" fill="#7f1d1d">不可溶雜質</text>
+
+          <rect x="0" y="76" width="114" height="58" rx="8" fill="#f0fdf4" stroke="#bbf7d0"/>
+          <text x="10" y="97" fill="#15803d">✓ 比小孔細小</text>
+          <text x="10" y="115" font-size="11" font-weight="500" fill="#14532d">水、可溶雜質</text>
+          <text x="10" y="128" font-size="11" font-weight="500" fill="#14532d">與微生物</text>
+        </g>
+
+        <text x="430" y="276" text-anchor="middle" font-size="12" fill="#475569">
+          小孔就像超微細的篩子：只放行細小粒子，阻擋較大的不可溶雜質
+        </text>
+      </svg>
+    `;
     }
 
-    function closeFilterModal() {
-        state.activeModal = "none";
-        ui.modalFilter.classList.remove("open");
+    function openPaperModal() {
+        if (ui.paperModal) ui.paperModal.classList.add("open");
+    }
+
+    function closePaperModal() {
+        if (ui.paperModal) ui.paperModal.classList.remove("open");
     }
 
     function mount(controlsEl, statusTbodyEl) {
@@ -867,52 +1142,50 @@
       <div class="slider-block">
         <div class="slider-header">
           <div class="slider-label">
-            💧 過濾進度：<span id="m2ProgDisplay" class="time-value">0%</span>
+            🧪 過濾進度：<span id="m2ProgDisplay" class="time-value">0%</span>
           </div>
-          <span id="m2PhaseBadge" class="phase-chip phase-alum">⏸ 狀態：準備就緒</span>
+          <span class="phase-chip phase-alum">觀察重點：濾紙微細小孔 vs. 雜質體積</span>
         </div>
         <input id="m2ProgSlider" type="range" min="0" max="100" step="1" value="0" />
       </div>
 
       <div class="btn-group">
-        <button id="m2PlayBtn" class="btn btn-primary">▶ 開始過濾 <span class="en">Filter</span></button>
-        <button id="m2FilterZoomBtn" class="btn btn-paper">🔍 放大濾紙（微觀過濾原理）</button>
+        <button id="m2PlayBtn" class="btn btn-primary">▶ 開始過濾 <span class="en">Start</span></button>
+        <button id="m2PaperBtn" class="btn btn-paper">🔎 觀察濾紙小孔 <span class="en">Pores</span></button>
+        <button id="m2MagBtn" class="btn btn-alum">🔍 橫切面放大鏡：開 <span class="en">Zoom On</span></button>
         <button id="m2ResetBtn" class="btn btn-reset">↺ 重置 <span class="en">Reset</span></button>
       </div>
 
-      <div class="btn-group sub-btn-group">
-        <button id="m2NoteBtn" class="btn btn-decant">📖 考點：濾液可否直接飲用？ <span class="en">Key Note</span></button>
-      </div>
-
-      <div id="m2NoteCard" class="summary-card" style="display: none;">
-        <div class="summary-title">📖 過濾法實驗考試重點 <span class="en">Filtration Exam Notes</span></div>
-        <div class="modal-note" style="margin-top: 8px;">
-          <strong>1. 殘渣（Residue）與濾液（Filtrate）：</strong><br/>
-          留在濾紙上的固體雜質稱為<strong>殘渣</strong>（包含較大及較小的不可溶雜質）；穿過濾紙流入下方燒杯的液體稱為<strong>濾液</strong>。<br/>
-          <strong>2. 為甚麼清澈的濾液仍不可直接飲用？</strong><br/>
-          因為<strong>可溶雜質（如鹽）</strong>和<strong>微生物（如細菌）</strong>的體積比濾紙的微孔還要小，會穿過濾紙並<strong>保留在下方的濾液中</strong>。
+      <div id="m2QuizCard" class="quiz-card" style="display: none;">
+        <div class="quiz-question">
+          🤔 <strong>迷思大挑戰：</strong>濾液看起來已經完全清澈透明，現在可以直接飲用嗎？
         </div>
+        <div class="quiz-options">
+          <button type="button" id="m2QuizYes" class="quiz-btn">✅ 可以，水已經完全清澈</button>
+          <button type="button" id="m2QuizNo" class="quiz-btn">❌ 不可以，仍可能有看不見的雜質</button>
+        </div>
+        <div id="m2QuizFeedback" class="quiz-feedback" style="display: none;"></div>
       </div>
 
-      <!-- 彈出視窗：濾紙微觀放大鏡 -->
-      <div id="m2ModalFilter" class="modal-backdrop" role="dialog" aria-modal="true">
-        <div class="modal-dialog modal-wide">
+      <div id="m2PaperModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="m2ModalTitle">
+        <div class="modal-dialog">
           <div class="modal-header">
-            <h3>🔍 濾紙微觀放大鏡：為甚麼只有部分物質能穿過濾紙？</h3>
-            <button type="button" class="modal-close" data-close-modal>✕</button>
+            <h3 id="m2ModalTitle">🔎 認識濾紙：為甚麼白紙可以隔開雜質？</h3>
+            <button type="button" id="m2ModalCloseX" class="modal-close" aria-label="關閉">✕</button>
           </div>
           <div class="modal-body">
-            <div class="modal-canvas-wrap">
-              <canvas id="m2FilterCanvas" class="modal-canvas"></canvas>
+            <div class="paper-svg-wrap">
+              ${buildFlatFilterPaperSVG()}
             </div>
             <div class="modal-note">
-              <strong>💡 微觀原理解說：</strong>
-              濾紙上有無數肉眼看不見的<strong>微孔（Pores）</strong>。<strong>較大及較小的不可溶雜質</strong>體積均大於微孔，因此全數被阻隔在濾紙上方；而<strong>可溶雜質</strong>和<strong>微生物</strong>體積比微孔小，會隨水流穿過微孔並<strong>保留在下方濾液中</strong>。
+              <strong>💡 科學重點：</strong>
+              濾紙並不是完全密封的！用顯微鏡放大後，會發現<strong>濾紙有很多微細小孔</strong>。
+              較大和較小的不可溶雜質體積比小孔大，會被擋在紙上成為<strong>殘渣</strong>；
+              而水、可溶雜質和微生物比小孔細小，會穿過小孔流下去成為<strong>濾液</strong>。
             </div>
           </div>
-          <div class="modal-footer modal-footer-split">
-            <button type="button" id="m2ReplayZoomBtn" class="btn btn-alum">↻ 重播微觀過濾過程</button>
-            <button type="button" class="btn btn-primary" data-close-modal>明白了，返回實驗</button>
+          <div class="modal-footer">
+            <button type="button" id="m2ModalCloseBtn" class="btn btn-primary">明白了，返回實驗</button>
           </div>
         </div>
       </div>
@@ -928,15 +1201,17 @@
         ui = {
             progDisplay: document.getElementById("m2ProgDisplay"),
             progSlider: document.getElementById("m2ProgSlider"),
-            phaseBadge: document.getElementById("m2PhaseBadge"),
             playBtn: document.getElementById("m2PlayBtn"),
-            filterZoomBtn: document.getElementById("m2FilterZoomBtn"),
+            paperBtn: document.getElementById("m2PaperBtn"),
+            magBtn: document.getElementById("m2MagBtn"),
             resetBtn: document.getElementById("m2ResetBtn"),
-            noteBtn: document.getElementById("m2NoteBtn"),
-            noteCard: document.getElementById("m2NoteCard"),
-            modalFilter: document.getElementById("m2ModalFilter"),
-            filterCanvas: document.getElementById("m2FilterCanvas"),
-            replayZoomBtn: document.getElementById("m2ReplayZoomBtn"),
+            quizCard: document.getElementById("m2QuizCard"),
+            quizBtnYes: document.getElementById("m2QuizYes"),
+            quizBtnNo: document.getElementById("m2QuizNo"),
+            quizFeedback: document.getElementById("m2QuizFeedback"),
+            paperModal: document.getElementById("m2PaperModal"),
+            modalCloseX: document.getElementById("m2ModalCloseX"),
+            modalCloseBtn: document.getElementById("m2ModalCloseBtn"),
             stLarge: document.getElementById("m2StLarge"),
             stSmall: document.getElementById("m2StSmall"),
             stSoluble: document.getElementById("m2StSoluble"),
@@ -946,44 +1221,77 @@
         ui.playBtn.addEventListener("click", () => {
             if (state.progress >= 1) {
                 state.progress = 0;
+                state.quizAnswer = null;
                 ui.progSlider.value = "0";
                 ui.progDisplay.textContent = "0%";
-                initSimulation();
+                initSimulation(); // 完整重置粒子與放大鏡隊列，確保從頭流下
             }
             state.isPlaying = !state.isPlaying;
             syncControlsUI();
         });
 
         ui.progSlider.addEventListener("input", () => {
+            const prevProg = state.progress;
             state.progress = parseInt(ui.progSlider.value, 10) / 100;
             ui.progDisplay.textContent = Math.round(state.progress * 100) + "%";
+            if (state.progress < 0.95) state.quizAnswer = null;
+
+            if (state.progress <= 0.04) {
+                resetZoomStream();
+            } else if (prevProg <= 0.04 && state.progress > 0.20) {
+                resetZoomStream();
+                state.zoomStream.forEach((z, idx) => {
+                    z.yNorm = (idx / state.zoomStream.length) * 0.92;
+                });
+            }
+
+            if (state.progress > 0.04) {
+                const upperWaterFrac = getMagnifierUpperWaterFrac(state.progress);
+                const minAllowedYNorm = lerp(0.50, 0.0, upperWaterFrac);
+                for (const z of state.zoomStream) {
+                    if (state.progress >= 0.94) {
+                        if (z.yNorm < 0) {
+                            z.done = true;
+                        } else if (z.yNorm < 0.62) {
+                            z.done = false;
+                            z.yNorm = 0.62 + (z.phase / (Math.PI * 2)) * 0.28;
+                        }
+                    } else if (!z.done && z.yNorm >= 0 && z.yNorm < minAllowedYNorm) {
+                        z.yNorm = minAllowedYNorm;
+                    }
+                }
+            }
+            syncControlsUI();
+        });
+
+        ui.paperBtn.addEventListener("click", openPaperModal);
+        ui.modalCloseX.addEventListener("click", closePaperModal);
+        ui.modalCloseBtn.addEventListener("click", closePaperModal);
+        ui.paperModal.addEventListener("click", (e) => {
+            if (e.target === ui.paperModal) closePaperModal();
+        });
+
+        keydownHandler = (e) => {
+            if (e.key === "Escape") closePaperModal();
+        };
+        window.addEventListener("keydown", keydownHandler);
+
+        ui.magBtn.addEventListener("click", () => {
+            state.showMagnifier = !state.showMagnifier;
             syncControlsUI();
         });
 
         ui.resetBtn.addEventListener("click", resetSimulation);
-        ui.filterZoomBtn.addEventListener("click", openFilterModal);
 
-        ui.replayZoomBtn.addEventListener("click", () => {
-            initFilterZoomParticles();
+        ui.quizBtnYes.addEventListener("click", () => {
+            state.quizAnswer = "yes";
+            renderQuizFeedback();
         });
 
-        ui.noteBtn.addEventListener("click", () => {
-            state.noteOpen = !state.noteOpen;
-            ui.noteCard.style.display = state.noteOpen ? "block" : "none";
-            syncControlsUI();
+        ui.quizBtnNo.addEventListener("click", () => {
+            state.quizAnswer = "no";
+            renderQuizFeedback();
         });
-
-        controlsEl.querySelectorAll("[data-close-modal]").forEach((btn) => {
-            btn.addEventListener("click", closeFilterModal);
-        });
-        ui.modalFilter.addEventListener("click", (e) => {
-            if (e.target === ui.modalFilter) closeFilterModal();
-        });
-
-        keydownHandler = (e) => {
-            if (e.key === "Escape") closeFilterModal();
-        };
-        window.addEventListener("keydown", keydownHandler);
 
         initSimulation();
         syncControlsUI();
@@ -993,6 +1301,7 @@
     function resetSimulation() {
         state.isPlaying = false;
         state.progress = 0;
+        state.quizAnswer = null;
         ui.progSlider.value = "0";
         ui.progDisplay.textContent = "0%";
         initSimulation();
@@ -1004,11 +1313,10 @@
         id: "mod2",
         titleZh: "模組二：過濾法實驗",
         titleEn: "Filtration Lab",
-        statusTitle: "濾液（下方燒杯）雜質檢查",
+        statusTitle: "濾液（燒杯 B）雜質檢查",
         mount,
         unmount() {
             state.isPlaying = false;
-            state.activeModal = "none";
             if (keydownHandler) {
                 window.removeEventListener("keydown", keydownHandler);
                 keydownHandler = null;
@@ -1017,6 +1325,9 @@
         update,
         render,
         onGlobalStateChange() {
+            if (state.progress >= 0.95) {
+                renderQuizFeedback();
+            }
             updateStatusAndTips();
         },
     });
