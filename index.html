@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>中一科學：水的淨化互動模擬</title>
+    <link rel="stylesheet" href="css/style.css" />
+    <!-- 依序載入共用核心與各教學模組（支援離線直接雙擊開啟） -->
+    <script defer src="js/shared.js"></script>
+    <script defer src="js/mod1-sedimentation.js"></script>
+    <script defer src="js/mod2-filtration.js"></script>
+    <script defer src="js/mod3-distillation.js"></script>
+    <!-- 日後新增模組二與模組三時，在此取消註解：
+  <script defer src="js/mod2-filtration.js"></script>
+  <script defer src="js/mod3-distillation.js"></script>
+  -->
+</head>
+
+<body>
+
+    <!-- 頂部導覽列 -->
+    <header>
+        <div class="brand">
+            <div class="brand-icon">💧</div>
+            <div>
+                <h1>中一科學：水的淨化 <span class="en">Water Purification</span></h1>
+                <div class="en-sub">宏觀與微觀互動實驗室</div>
+            </div>
+        </div>
+
+        <nav id="navTabs" class="nav-tabs" aria-label="淨化方法切換">
+            <button class="tab-btn active" data-module="mod1">
+                1. 沉積法 <span class="en">Sedimentation</span>
+            </button>
+            <button class="tab-btn" data-module="mod2" disabled title="即將開發">
+                2. 過濾法 <span class="en">Filtration</span>（待加入）
+            </button>
+            <button class="tab-btn" data-module="mod3" disabled title="即將開發">
+                3. 蒸餾法 <span class="en">Distillation</span>（待加入）
+            </button>
+        </nav>
+
+        <div class="header-actions">
+            <button id="langToggle" class="lang-toggle">中英對照：開</button>
+        </div>
+    </header>
+
+    <!-- 主內容區 -->
+    <main>
+        <!-- 左側：互動實驗畫布 + 模組專屬控制列 -->
+        <section class="card">
+            <div class="stage-header">
+                <div id="stageTitle" class="stage-title">
+                    模組一：沉積法實驗 <span class="en">Sedimentation Lab</span>
+                </div>
+
+                <div id="microToggle" class="micro-switch" role="switch" aria-checked="false" tabindex="0">
+                    <span>🔬 顯微透視鏡 <span class="en">Micro-View</span></span>
+                    <div class="switch-pill"></div>
+                </div>
+            </div>
+
+            <div id="canvasWrap" class="canvas-wrap">
+                <div id="viewBadge" class="view-badge">👁️ 肉眼所見模式（宏觀）</div>
+                <canvas id="simCanvas"></canvas>
+            </div>
+
+            <!-- 由各模組動態掛載控制元件 -->
+            <div id="moduleControls" class="controls-panel"></div>
+        </section>
+
+        <!-- 右側：共用圖例 + 雜質追蹤表 + 教學提示 -->
+        <!-- 右側：實驗引導（置頂） + 共用圖例 + 雜質追蹤表 -->
+        <aside class="side-col">
+            <!-- 動態教學觀察提示（移至右上角最顯眼位置） -->
+            <div id="tipBox" class="tip-box"></div>
+        
+            <!-- 四種雜質統一圖例 -->
+            <div class="card panel-section">
+                <div class="panel-title">
+                    <span>四種水中雜質 <span class="en">4 Types of Impurities</span></span>
+                </div>
+                <div class="legend-list">
+                    <div class="legend-item">
+                        <div class="legend-icon">
+                            <svg width="24" height="24" viewBox="0 0 24 24">
+                                <polygon points="5,8 12,4 20,9 18,18 9,20 4,14" fill="#8b5a2b" stroke="#5c3a1a"
+                                    stroke-width="1.5" />
+                            </svg>
+                        </div>
+                        <div class="legend-info">
+                            <strong>1. 較大的不可溶雜質 <span class="en">Larger insoluble</span></strong>
+                            <span>例子：沙粒、碎石（重，靜置時自然下沉）</span>
+                        </div>
+                    </div>
+        
+                    <div class="legend-item">
+                        <div class="legend-icon">
+                            <svg width="24" height="24" viewBox="0 0 24 24">
+                                <circle cx="9" cy="10" r="3.5" fill="#facc15" />
+                                <circle cx="16" cy="15" r="3" fill="#eab308" />
+                                <circle cx="15" cy="8" r="2.3" fill="#facc15" />
+                            </svg>
+                        </div>
+                        <div class="legend-info">
+                            <strong>2. 較小的不可溶雜質 <span class="en">Smaller insoluble</span></strong>
+                            <span>例子：幼泥（輕，長期懸浮；加明礬可助大部分沉降）</span>
+                        </div>
+                    </div>
+        
+                    <div class="legend-item">
+                        <div class="legend-icon">
+                            <svg width="24" height="24" viewBox="0 0 24 24">
+                                <polygon points="12,5 15,10 12,15 9,10" fill="#7dd3fc" />
+                                <polygon points="7,13 9.5,16.5 7,20 4.5,16.5" fill="#bae6fd" />
+                                <polygon points="17,12 19.5,15.5 17,19 14.5,15.5" fill="#e0f2fe" />
+                            </svg>
+                        </div>
+                        <div class="legend-info">
+                            <strong>3. 可溶雜質 <span class="en">Soluble impurities</span></strong>
+                            <span>例子：食鹽、礦物質（肉眼不可見，不會下沉）</span>
+                        </div>
+                    </div>
+        
+                    <div class="legend-item">
+                        <div class="legend-icon">
+                            <svg width="24" height="24" viewBox="0 0 24 24">
+                                <ellipse cx="13" cy="12" rx="6" ry="3.6" fill="#4ade80" stroke="#16a34a" stroke-width="1" />
+                                <path d="M7,12 Q4,9 2,12" fill="none" stroke="#86efac" stroke-width="1.5"
+                                    stroke-linecap="round" />
+                                <circle cx="15.5" cy="11.5" r="1" fill="#064e3b" />
+                            </svg>
+                        </div>
+                        <div class="legend-info">
+                            <strong>4. 微生物 <span class="en">Microorganisms</span></strong>
+                            <span>例子：細菌（肉眼不可見，會自主游動）</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        
+            <!-- 雜質移除追蹤儀表板（附 POE 教師隱藏開關） -->
+            <div class="card panel-section">
+                <div class="panel-title">
+                    <span id="statusPanelTitle">雜質移除檢查表</span>
+                    <button id="poeToggle" class="poe-btn">🙈 隱藏答案（教師提問用）</button>
+                </div>
+        
+                <div id="poeHiddenBox" class="poe-hidden-box" style="display: none;">
+                    <strong>課堂預測模式（POE）已開啟</strong><br />
+                    請先引導學生預測處理後的結果，<br />
+                    再點擊右上角「顯示答案」揭曉。
+                </div>
+        
+                <table id="statusTable" class="status-table">
+                    <thead>
+                        <tr>
+                            <th>雜質類別</th>
+                            <th>移除狀態</th>
+                        </tr>
+                    </thead>
+                    <tbody id="statusTbody"></tbody>
+                </table>
+            </div>
+        </aside>
+    </main>
+
+</body>
+
+</html>
